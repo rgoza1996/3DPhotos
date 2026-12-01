@@ -273,7 +273,15 @@ class MetaEmberProvider(
             return ProviderResult(error = ProviderError.InvalidResponseFormat(finish))
         }
         return try {
-            val parsed = json.decodeFromString<AnalysisResult>(content)
+            val parsed = try {
+                json.decodeFromString<AnalysisResult>(content)
+            } catch (e1: Exception) {
+                // Handle wrapped {"AnalysisResult": {...}} quirk from live muse-ember-1.0
+                try {
+                    val wrapper = json.parseToJsonElement(content).jsonObject["AnalysisResult"]
+                    if (wrapper != null) json.decodeFromJsonElement<AnalysisResult>(wrapper) else throw e1
+                } catch (_: Exception) { throw e1 }
+            }
             ProviderResult(value = parsed, usage = usage, provider = ProviderProvenance(PROVIDER_ID, MODEL_ID, DISPLAY_NAME))
         } catch (e: Exception) {
             ProviderResult(error = ProviderError.InvalidResponseFormat())
