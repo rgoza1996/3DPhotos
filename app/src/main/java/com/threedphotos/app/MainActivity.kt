@@ -7,6 +7,7 @@ import com.threedphotos.app.ui.theme.ThreeDPhotosTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { ThreeDPhotosTheme { ThreeDPhotosNavHost() } }
+        val container = (application as ThreeDPhotosApplication).container
+        setContent { ThreeDPhotosTheme { ThreeDPhotosNavHost(container) } }
     }
 }

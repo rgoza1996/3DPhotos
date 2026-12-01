@@ -1,0 +1,67 @@
+package com.threedphotos.app.feature.assets
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import com.threedphotos.app.core.model.*
+import com.threedphotos.app.core.storage.ProjectRepository
+import kotlinx.coroutines.flow.*
+
+class AssetLibraryViewModel(private val repo: ProjectRepository) : ViewModel() {
+    private val _assets = MutableStateFlow<List<SavedAssetRecord>>(emptyList())
+    val assets: StateFlow<List<SavedAssetRecord>> = _assets
+    init { refresh() }
+    fun refresh() { _assets.value = repo.list().sortedByDescending { it.createdAtEpochMs } }
+    fun rename(assetId: String, newTitle: String) { if (newTitle.isBlank()) return }
+    fun delete(assetId: String) { repo.deleteAsset(assetId); refresh() }
+    fun cachedGlbValid(path: String?): Boolean {
+        if (path.isNullOrBlank()) return false
+        val f = java.io.File(path)
+        if (!f.exists() || f.length() < 12) return false
+        val b = f.readBytes()
+        return b[0]==0x67.toByte() && b[1]==0x6C.toByte()
+    }
+    fun verifyMediaExists(projectId: String): Boolean = repo.verifyMediaExists(projectId)
+}
+
+@Composable
+fun AssetLibraryScreen(vm: AssetLibraryViewModel, modifier: Modifier = Modifier) {
+    val list by vm.assets.collectAsState()
+    Column(modifier.padding(16.dp)) {
+        Text("Asset Library", style = MaterialTheme.typography.headlineSmall)
+        list.forEach { rec ->
+            Card(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+                Column {
+                    Text(rec.title)
+                    Text(rec.summary, maxLines = 2)
+                    Text(rec.styleId.name + " \u00B7 " + rec.modelId)
+                }
+            }
+        }
+    }
+}
+@Composable
+fun AssetDetailScreen(record: SavedAssetRecord, onRegenerate: ()->Unit = {}, onDelete: ()->Unit = {}) {
+    Column {
+        Text(record.title, style = MaterialTheme.typography.headlineMedium)
+        Text(record.summary)
+        Text("provider=" + record.providerId + " model=" + record.modelId)
+        Text("This is an artistic approximation; not a biometric clone.")
+        Row {
+            Button(onClick = onRegenerate) { Text("Regenerate") }
+            Button(onClick = onDelete) { Text("Delete") }
+        }
+    }
+}
+@Composable
+fun RegenerateSheet(onConfirm: ()->Unit, onDismiss: ()->Unit = {}) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = { TextButton(onClick = onConfirm) { Text("Regenerate") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        text = { Text("Regenerate asset with same media? This will make an API call.") },
+        title = { Text("Regenerate") }
+    )
+}
