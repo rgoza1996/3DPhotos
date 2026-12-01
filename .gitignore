@@ -1,0 +1,23 @@
+*.apk
+*.aab
+*.dex
+*.class
+/build
+/app/build
+.gradle/
+.idea/
+local.properties
+*.keystore
+*.key
+# Never commit trailer or media artifacts
+3DPhotos_YouTube_Trailer.mp4
+*.mp4
+*.glb
+*.gltf
+*.ass
+*.srt
+trailer_work/
+build/
+*.jpg
+*.jpeg
+*.png

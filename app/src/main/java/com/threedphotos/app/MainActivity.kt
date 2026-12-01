@@ -1,0 +1,12 @@
+package com.threedphotos.app
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import com.threedphotos.app.ui.navigation.ThreeDPhotosNavHost
+import com.threedphotos.app.ui.theme.ThreeDPhotosTheme
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent { ThreeDPhotosTheme { ThreeDPhotosNavHost() } }
+    }
+}
