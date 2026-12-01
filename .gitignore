@@ -21,3 +21,4 @@ build/
 *.jpg
 *.jpeg
 *.png
+.kotlin/
