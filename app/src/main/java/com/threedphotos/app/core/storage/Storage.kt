@@ -260,6 +260,9 @@ class FileBackedProjectIndex(private val filesDir: File) : ProjectIndex {
 }
 
 class ProjectRepository(private val index: ProjectIndex, private val mediaStore: MediaFileStore) {
+    fun upsertProject(project: CaptureProject) { index.upsertProject(project) }
+    fun insertAsset(record: SavedAssetRecord) { index.insertAsset(record) }
+    fun getAsset(assetId: String): SavedAssetRecord? = index.getAsset(assetId)
     fun verifyMediaExists(projectId: String): Boolean {
         val dir = mediaStore.projectDir(projectId)
         val projJson = File(dir, "project.json")

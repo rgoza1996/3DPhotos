@@ -11,7 +11,7 @@
 - Snap: CameraX Preview/ImageCapture `CAPTURE_MODE_MINIMIZE_LATENCY`, flash, gallery fallback (24MiB), `ImagePrepHelper` EXIF + compression, auto analysis, retake cleanup, style/variation/multi-style, batch dialog → `GenerationJobCoordinator` → Preview.
 - Pro: silent `VideoCapture Recorder HD` (never `withAudioEnabled`, zero `RECORD_AUDIO`), 29.75s auto-stop, ON_STOP cleanup, frame extraction 7/12, missing-angle card (must not block generation), recency-weighted budget.
 - Presets, Job coordinator (immediate sibling persistence, cooperative cancel preserving completed), WebView sandbox (real shadowed globals, resource/time watchdogs, GLB export), Asset library (newest-first, rename/delete/cached GLB, regenerate pre-flight), Settings (encrypted key + persistent USD telemetry with $5/$7/$8.50 banners, ping, reset dialog).
-- Offline `MockWebServer` 5-tier E2E (63 tests) + `ThreeJsSandboxSecurityTest` (configureSandboxWebView, 403, wrap, 0 TCP). Live `muse-ember-1.0` smoke (4 req, <$0.05) in verification report.
+- Offline `MockWebServer` 5-tier E2E (68 tests, 0 failures, 0 skipped) + `ThreeJsSandboxSecurityTest` (configureSandboxWebView, 403, wrap, 0 TCP). Live `muse-ember-1.0` smoke (4 req, <$0.05) in verification report.
 
 ## Build / Test
 ```bash

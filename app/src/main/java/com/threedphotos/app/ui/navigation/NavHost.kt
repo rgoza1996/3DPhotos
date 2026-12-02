@@ -12,7 +12,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -30,6 +29,7 @@ import com.threedphotos.app.feature.home.HomeScreen
 import com.threedphotos.app.feature.presets.PresetsScreen
 import com.threedphotos.app.feature.settings.SettingsScreen
 import com.threedphotos.app.core.model.GenerationOutput
+import kotlinx.coroutines.launch
 
 sealed class AppDestination(val route: String, val label: String) {
     object Home : AppDestination("home", "Home")
@@ -94,8 +94,7 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
             }
             composable(AppDestination.Assets.route) {
                 val vm = remember { container?.createAssetLibraryViewModel() }
-                if (vm != null) AssetLibraryScreen(vm) else Text("Assets")
-                // Item clicks navigate to AssetDetail/{assetId} - handled via onAssetClick in library screen
+                if (vm != null) AssetLibraryScreen(vm, onAssetClick = { nav.navigate("asset_detail/$it") }) else Text("Assets")
             }
             composable(AppDestination.Presets.route) {
                 val vm = remember { container?.createPresetsViewModel() }
@@ -114,7 +113,39 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
             }
             composable(AppDestination.AssetDetail.route) { backStackEntry ->
                 val assetId = backStackEntry.arguments?.getString("assetId") ?: ""
-                com.threedphotos.app.feature.assets.AssetDetailScreen(record = com.threedphotos.app.core.model.SavedAssetRecord(assetId = assetId, projectId = "", title = "Asset " + assetId, summary = "", assetCodePath = ""), onRegenerate = {}, onDelete = {})
+                val c = container
+                val projectRepo = c?.projectRepository
+                val record = if (projectRepo != null) projectRepo.getAsset(assetId) else null
+                if (record != null && c != null && projectRepo != null) {
+                    val assetCode = try {
+                        val p = java.io.File(c.mediaFileStore.outputDir(record.projectId, record.assetId), "asset.js")
+                        if (p.exists()) p.readText() else ""
+                    } catch (_: Exception) { "" }
+                    val scope = androidx.compose.runtime.rememberCoroutineScope()
+                    com.threedphotos.app.feature.assets.AssetDetailScreen(
+                        record = record,
+                        assetCode = assetCode,
+                        onRename = { newTitle -> projectRepo?.renameAsset(assetId, newTitle) },
+                        onDelete = {
+                            projectRepo?.deleteAsset(assetId)
+                            nav.popBackStack()
+                        },
+                        onRegenerate = {
+                            if (!projectRepo.verifyMediaExists(record.projectId)) return@AssetDetailScreen
+                            scope.launch {
+                                val b64 = try {
+                                    val m = java.io.File(c.mediaFileStore.mediaDir(record.projectId), "photo_upload.jpg")
+                                    if (m.exists()) listOf(java.util.Base64.getEncoder().encodeToString(m.readBytes())) else emptyList()
+                                } catch (_: Exception) { emptyList() }
+                                val plan = com.threedphotos.app.feature.jobs.OutputPlan.SameStyleVariations(record.styleId, 1)
+                                val job = c.generationJobCoordinator.startBatch(record.projectId, plan, record.settings, b64, record.captureMode == com.threedphotos.app.core.model.CaptureMode.PRO_VIDEO)
+                                nav.navigate("preview/${job.id}")
+                            }
+                        }
+                    )
+                } else {
+                    Text("Asset not found: " + assetId)
+                }
             }
         }
     }

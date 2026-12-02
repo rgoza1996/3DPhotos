@@ -13,6 +13,8 @@ import androidx.webkit.JavaScriptReplyProxy
 import com.threedphotos.app.core.model.*
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -177,7 +179,7 @@ fun ThreeJsSandboxWebView(
                 showReload = false
                 if (code.isNotBlank()) {
                     requestSeq++
-                    proxy.postMessage("""{"type":"loadAsset","code":"${code.replace("\"","\\\"").replace("\n","\\n")}","requestSeq":$requestSeq}""")
+                    proxy.postMessage(buildJsonObject { put("type", "loadAsset"); put("code", code); put("requestSeq", requestSeq) }.toString())
                 }
             }
             "assetLoaded" -> { loaded = true; msg.stats?.let { onStats(it) }; onReady() }
@@ -202,7 +204,7 @@ fun ThreeJsSandboxWebView(
     LaunchedEffect(code, loaded, replyProxy) {
         if (loaded && replyProxy != null && code.isNotBlank()) {
             requestSeq++
-            try { replyProxy?.postMessage("""{"type":"loadAsset","code":"${code.replace("\"","\\\"").replace("\n","\\n")}","requestSeq":$requestSeq}""") } catch (_: Exception) {}
+            try { replyProxy?.postMessage(buildJsonObject { put("type", "loadAsset"); put("code", code); put("requestSeq", requestSeq) }.toString()) } catch (_: Exception) {}
         }
     }
     LaunchedEffect(cameraPreset, replyProxy, loaded) {
@@ -249,17 +251,19 @@ fun ThreeJsSandboxWebView(
                 if (errorBanner != null) {
                     Card { Text(errorBanner!!) }
                 }
-                androidx.compose.ui.viewinterop.AndroidView(
-                    factory = { ctx ->
-                        val wv = WebView(ctx)
-                        configureSandboxWebView(wv, onMessage = onMessage, onBlocked = { url ->
-                            errorBanner = "Blocked: " + url
-                        })
-                        wv.loadUrl("https://appassets.androidplatform.net/assets/threejs_sandbox/index.html")
-                        wv
-                    },
-                    modifier = Modifier.weight(1f).fillMaxWidth()
-                )
+                key(nonce) {
+                    androidx.compose.ui.viewinterop.AndroidView(
+                        factory = { ctx ->
+                            val wv = WebView(ctx)
+                            configureSandboxWebView(wv, onMessage = onMessage, onBlocked = { url ->
+                                errorBanner = "Blocked: " + url
+                            })
+                            wv.loadUrl("https://appassets.androidplatform.net/assets/threejs_sandbox/index.html")
+                            wv
+                        },
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    )
+                }
             }
         }
     }

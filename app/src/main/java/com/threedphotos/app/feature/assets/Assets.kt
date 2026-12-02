@@ -27,12 +27,12 @@ class AssetLibraryViewModel(private val repo: ProjectRepository) : ViewModel() {
 }
 
 @Composable
-fun AssetLibraryScreen(vm: AssetLibraryViewModel, modifier: Modifier = Modifier) {
+fun AssetLibraryScreen(vm: AssetLibraryViewModel, modifier: Modifier = Modifier, onAssetClick: (String) -> Unit = {}) {
     val list by vm.assets.collectAsState()
     Column(modifier.padding(16.dp)) {
         Text("Asset Library", style = MaterialTheme.typography.headlineSmall)
         list.forEach { rec ->
-            Card(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+            Card(onClick = { onAssetClick(rec.assetId) }, modifier = Modifier.fillMaxWidth().padding(8.dp)) {
                 Column {
                     Text(rec.title)
                     Text(rec.summary, maxLines = 2)
@@ -43,14 +43,38 @@ fun AssetLibraryScreen(vm: AssetLibraryViewModel, modifier: Modifier = Modifier)
     }
 }
 @Composable
-fun AssetDetailScreen(record: SavedAssetRecord, onRegenerate: ()->Unit = {}, onDelete: ()->Unit = {}) {
+fun AssetDetailScreen(record: SavedAssetRecord, assetCode: String = "", onRegenerate: ()->Unit = {}, onDelete: ()->Unit = {}, onRename: (String) -> Unit = {}) {
+    var showRename by remember { mutableStateOf(false) }
+    var showRegen by remember { mutableStateOf(false) }
+    var newTitle by remember { mutableStateOf(record.title) }
+    if (showRename) {
+        AlertDialog(
+            onDismissRequest = { showRename = false },
+            title = { Text("Rename asset") },
+            text = { OutlinedTextField(value = newTitle, onValueChange = { newTitle = it }, label = { Text("Title") }) },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (newTitle.isNotBlank()) onRename(newTitle.trim())
+                    showRename = false
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showRename = false }) { Text("Cancel") } }
+        )
+    }
+    if (showRegen) {
+        RegenerateSheet(onConfirm = { showRegen = false; onRegenerate() }, onDismiss = { showRegen = false })
+    }
     Column {
         Text(record.title, style = MaterialTheme.typography.headlineMedium)
         Text(record.summary)
         Text("provider=" + record.providerId + " model=" + record.modelId)
         Text("This is an artistic approximation; not a biometric clone.")
+        if (assetCode.isNotBlank()) {
+            com.threedphotos.app.feature.renderer.ThreeJsSandboxWebView(code = assetCode, modifier = Modifier.fillMaxWidth().height(280.dp))
+        }
         Row {
-            Button(onClick = onRegenerate) { Text("Regenerate") }
+            Button(onClick = { showRename = true }) { Text("Rename") }
+            Button(onClick = { showRegen = true }) { Text("Regenerate") }
             Button(onClick = onDelete) { Text("Delete") }
         }
     }

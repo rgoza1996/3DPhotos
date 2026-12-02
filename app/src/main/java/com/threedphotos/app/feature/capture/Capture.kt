@@ -7,13 +7,22 @@ import android.media.MediaMetadataRetriever
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.Preview
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageCapture.OnImageSavedCallback
 import androidx.camera.view.PreviewView
 import androidx.camera.video.VideoCapture
 import androidx.camera.video.Recorder
 import androidx.camera.video.QualitySelector
 import androidx.camera.video.Quality
+import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoRecordEvent
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -23,6 +32,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.threedphotos.app.core.model.*
 import com.threedphotos.app.core.provider.*
+import com.threedphotos.app.feature.jobs.totalRequestedOutputs
 import com.threedphotos.app.feature.presets.ArtStyleSelector
 import com.threedphotos.app.feature.presets.VariationCountSelector
 
@@ -276,6 +286,7 @@ data class ProVideoUiState(
     val analysisState: AnalysisStatus = AnalysisStatus.Idle,
     val canProceedToGeneration: Boolean = false,
     val missingViews: List<MissingViewRequest> = emptyList(),
+    val targetMissingView: MissingViewRequest? = null,
     val errorMessage: String? = null
 )
 
@@ -298,6 +309,34 @@ class ProVideoViewModel(private val provider: AiProvider, private val context: C
         _state.value = cur.copy(clips = cur.clips + path, canProceedToGeneration = true)
     }
     fun budget(allClips: List<List<String>>): List<String> = budgetFramePathsAcrossClips(allClips, minOf(MAX_COMBINED_FRAME_BUDGET, provider.capabilities.maxImageCount))
+    fun selectTargetMissingView(view: MissingViewRequest) { _state.value = _state.value.copy(targetMissingView = view) }
+    fun currentBudgetedBase64(): String? {
+        val clips = _state.value.clips
+        if (clips.isEmpty()) return null
+        val allFrames = clips.map { try { extractor.extractFrames(it, DEFAULT_TARGET_FRAME_COUNT).map { f -> f.absolutePath } } catch (_: Exception) { emptyList() } }
+        val picks = budget(allFrames)
+        if (picks.isEmpty()) return null
+        return File(picks.first()).takeIf { it.exists() }?.let { java.util.Base64.getEncoder().encodeToString(it.readBytes()) }
+    }
+    fun analyzeClips() {
+        val clips = _state.value.clips.toList()
+        if (clips.isEmpty()) return
+        _state.value = _state.value.copy(analysisState = AnalysisStatus.Analyzing)
+        viewModelScope.launch {
+            try {
+                val frames = clips.flatMap { try { extractor.extractFrames(it, DEFAULT_TARGET_FRAME_COUNT) } catch (_: Exception) { emptyList() } }
+                val budgeted = budget(clips.map { try { extractor.extractFrames(it, DEFAULT_TARGET_FRAME_COUNT).map { f -> f.absolutePath } } catch (_: Exception) { emptyList() } })
+                val b64 = budgeted.mapNotNull { p -> File(p).takeIf { it.exists() }?.let { java.util.Base64.getEncoder().encodeToString(it.readBytes()) } }
+                val res = provider.analyzeReference(AnalysisRequest("pro", CaptureMode.PRO_VIDEO, b64))
+                val cur = _state.value
+                _state.value = if (res.error == null && res.value != null) cur.copy(analysisState = AnalysisStatus.Ready(res.value!!), missingViews = res.value!!.missingViews, canProceedToGeneration = true) else cur.copy(analysisState = AnalysisStatus.Failed(res.error ?: ProviderError.InvalidResponseFormat()))
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(analysisState = AnalysisStatus.Failed(ProviderError.NetworkTimeout()))
+            }
+        }
+    }
+    fun setRecording(recording: Boolean) { _state.value = _state.value.copy(isRecording = recording) }
+    fun setRecordingMs(ms: Long) { _state.value = _state.value.copy(recordingMs = ms) }
 }
 
 @Composable
@@ -322,30 +361,102 @@ fun MissingViewsReviewCard(views: List<MissingViewRequest>, onCapture: (MissingV
 @Composable
 fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.jobs.GenerationJobCoordinator? = null, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}) {
     var hasPermission by remember { mutableStateOf(false) }
-    var galleryLaunched by remember { mutableStateOf(false) }
+    var flashEnabled by remember { mutableStateOf(false) }
+    var showCostConfirm by remember { mutableStateOf(false) }
     val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
     val snapContext = androidx.compose.ui.platform.LocalContext.current
-    val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri -> if (uri != null) { try { val bytes = snapContext.contentResolver.openInputStream(uri)?.readBytes() } catch (_: Exception) { null } } }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            try {
+                snapContext.contentResolver.openInputStream(uri)?.use {
+                    val bytes = it.readBytes()
+                    if (bytes.size <= MAX_IMPORT_BYTES) {
+                        vm.onPhotoCapturedOrImported(bytes)
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
     androidx.compose.runtime.LaunchedEffect(Unit) { launcher.launch(android.Manifest.permission.CAMERA) }
+    androidx.compose.runtime.LaunchedEffect(flashEnabled, imageCapture) {
+        imageCapture?.flashMode = if (flashEnabled) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF
+    }
+    val snapState by vm.state.collectAsState()
+    val currentStyle = when (val s = snapState) { is SnapUiState.CameraReady -> s.selectedStyle; is SnapUiState.ReviewCapturedPhoto -> s.selectedStyle; else -> ArtStyleId.LOW_POLY }
+    val currentCount = when (val s = snapState) { is SnapUiState.CameraReady -> s.variationCount; is SnapUiState.ReviewCapturedPhoto -> s.variationCount; else -> 1 }
+    val snapProjectId = (snapState as? SnapUiState.ReviewCapturedPhoto)?.projectId
+    val snapSettings = (snapState as? SnapUiState.ReviewCapturedPhoto)?.settings ?: GenerationSettings()
+    val plan = vm.buildOutputPlan()
+    val isMultiClip = false
     Column(modifier = Modifier.padding(16.dp)) {
         Text("Snap Capture", style = MaterialTheme.typography.headlineSmall)
         Text("EXIF-normalized JPEG ≤1536px / ≤4MiB")
         if (hasPermission) {
-            Text("CameraX PreviewView + ImageCapture (CAPTURE_MODE_MINIMIZE_LATENCY, FLASH)")
+            AndroidView(factory = { ctx ->
+                val previewView = PreviewView(ctx).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+                val cameraProvider = ProcessCameraProvider.getInstance(ctx)
+                cameraProvider.addListener({
+                    val provider = cameraProvider.get()
+                    val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                    val ic = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
+                    imageCapture = ic
+                    provider.unbindAll()
+                    provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, ic)
+                }, ctx.mainExecutor)
+                previewView
+            }, modifier = Modifier.fillMaxWidth().height(280.dp))
             Row {
-                Button(onClick = { val bytes = ByteArray(0); vm.onPhotoCapturedOrImported(bytes) }) { Text("Capture") }
-                Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Flash") }
+                Button(onClick = {
+                    val ic = imageCapture
+                    if (ic != null) {
+                        val tmpFile = File(snapContext.cacheDir, "capture_" + System.currentTimeMillis() + ".jpg")
+                        ic.takePicture(androidx.camera.core.ImageCapture.OutputFileOptions.Builder(tmpFile).build(), snapContext.mainExecutor, object : ImageCapture.OnImageSavedCallback {
+                            override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                                try {
+                                    val bytes = tmpFile.readBytes()
+                                    vm.onPhotoCapturedOrImported(bytes)
+                                } catch (_: Exception) {}
+                            }
+                            override fun onError(exception: ImageCaptureException) {}
+                        })
+                    }
+                }) { Text("Capture") }
+                Button(onClick = { flashEnabled = !flashEnabled }) { Text(if (flashEnabled) "Flash On" else "Flash") }
                 Button(onClick = { galleryLauncher.launch("image/*") }) { Text("Gallery (24MiB)") }
             }
         } else {
             Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Grant Camera") }
             Button(onClick = { galleryLauncher.launch("image/*") }) { Text("Use Gallery") }
         }
-        val snapState by vm.state.collectAsState()
-        val currentStyle = if (snapState is SnapUiState.CameraReady) (snapState as SnapUiState.CameraReady).selectedStyle else ArtStyleId.LOW_POLY
-        ArtStyleSelector(selected = currentStyle, onSelect = {})
-        VariationCountSelector(count = 1, onChange = {})
-        TextButton(onClick = onGenerate) { Text("Generate 3D") }
+        ArtStyleSelector(selected = currentStyle, onSelect = { vm.updateStyle(it) })
+        VariationCountSelector(count = currentCount, onChange = { vm.updateVariationCount(it) })
+        TextButton(onClick = {
+            val total = plan.totalRequestedOutputs()
+            if (total > 1 || (isMultiClip && total >= 1)) showCostConfirm = true else {
+                scope.launch {
+                    val b64 = vm.currentUploadBase64() ?: return@launch
+                    val pid = snapProjectId ?: "snap"
+                    val job = jobCoordinator?.startBatch(pid, plan, snapSettings, listOf(b64), false)
+                    if (job != null) onPreview(job.id) else onGenerate()
+                }
+            }
+        }) { Text("Generate 3D") }
+        if (showCostConfirm) {
+            com.threedphotos.app.feature.jobs.BatchCostConfirmationDialog(plan = plan, isMultiClip = isMultiClip,
+                onConfirm = {
+                    showCostConfirm = false
+                    scope.launch {
+                        val b64 = vm.currentUploadBase64() ?: return@launch
+                        val pid = snapProjectId ?: "snap"
+                        val job = jobCoordinator?.startBatch(pid, plan, snapSettings, listOf(b64), false)
+                        if (job != null) onPreview(job.id) else onGenerate()
+                    }
+                },
+                onDismiss = { showCostConfirm = false })
+        }
         TextButton(onClick = { vm.retakePhoto() }) { Text("Retake") }
     }
 }
@@ -354,50 +465,128 @@ fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.f
     var hasPermission by remember { mutableStateOf(false) }
     val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri -> if (uri != null) { try { ctx.contentResolver.openInputStream(uri)?.use { val out = File(ctx.cacheDir, "imported_" + System.currentTimeMillis() + ".mp4"); out.outputStream().use { s -> s.write(it.readBytes()) }; vm.onClipFinalized(out.absolutePath, 1000) } } catch (_: Exception) {} } }
-    androidx.compose.runtime.LaunchedEffect(Unit) { launcher.launch(android.Manifest.permission.CAMERA) }
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
+    var recording by remember { mutableStateOf<Recording?>(null) }
+    var outFile by remember { mutableStateOf<File?>(null) }
+    var elapsedMs by remember { mutableStateOf(0L) }
     val state by vm.state.collectAsState()
+    val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            try {
+                ctx.contentResolver.openInputStream(uri)?.use {
+                    val bytes = it.readBytes()
+                    if (bytes.size <= MAX_VIDEO_IMPORT_BYTES) {
+                        val out = File(ctx.cacheDir, "imported_" + System.currentTimeMillis() + ".mp4")
+                        out.outputStream().use { s -> s.write(bytes) }
+                        val retr = MediaMetadataRetriever()
+                        var actualDurationMs = 0L
+                        try {
+                            retr.setDataSource(ctx, uri)
+                            actualDurationMs = retr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                        } finally {
+                            try { retr.release() } catch (_: Exception) {}
+                        }
+                        if (actualDurationMs == 0L) actualDurationMs = 1000L
+                        vm.onClipFinalized(out.absolutePath, actualDurationMs)
+                        vm.analyzeClips()
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+    androidx.compose.runtime.LaunchedEffect(Unit) { launcher.launch(android.Manifest.permission.CAMERA) }
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                recording?.stop()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    androidx.compose.runtime.LaunchedEffect(elapsedMs, recording != null) {
+        if (recording != null && elapsedMs >= 29_750) {
+            recording?.stop()
+        }
+    }
+    val startTimeRef = remember { mutableStateOf(0L) }
     Column(modifier = Modifier.padding(16.dp)) {
         Text("Pro Silent Walkaround", style = MaterialTheme.typography.headlineSmall)
         Text("Video-only 800ms-30s, zero audio, 7 frames/clip ≤12 budget")
         if (!hasPermission) {
             Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Grant Camera") }
         } else {
-            Text("CameraX PreviewView + VideoCapture Recorder HD (silent)")
-            ProCaptureGuideOverlay(targetMissingView = null, recordingMs = 0)
+            AndroidView(factory = { c ->
+                val previewView = PreviewView(c).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+                val cameraProvider = ProcessCameraProvider.getInstance(c)
+                cameraProvider.addListener({
+                    val provider = cameraProvider.get()
+                    val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                    val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build()
+                    val vc = VideoCapture.withOutput(recorder)
+                    videoCapture = vc
+                    provider.unbindAll()
+                    provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, vc)
+                }, c.mainExecutor)
+                previewView
+            }, modifier = Modifier.fillMaxWidth().height(280.dp))
+            ProCaptureGuideOverlay(targetMissingView = state.targetMissingView, recordingMs = elapsedMs)
             Row {
-                Button(onClick = { /* silent VideoCapture start */ }) { Text("Record") }
+                Button(onClick = {
+                    val vc = videoCapture
+                    if (recording == null && vc != null) {
+                        val out = File(ctx.cacheDir, "clip_" + System.currentTimeMillis() + ".mp4")
+                        outFile = out
+                        startTimeRef.value = System.currentTimeMillis()
+                        elapsedMs = 0L
+                        vm.setRecording(true)
+                        recording = vc.output.prepareRecording(ctx, FileOutputOptions.Builder(out).build()).start(ctx.mainExecutor) { event ->
+                            if (event is VideoRecordEvent.Status) {
+                                val elapsed = System.currentTimeMillis() - startTimeRef.value
+                                elapsedMs = elapsed
+                                vm.setRecordingMs(elapsed)
+                            } else if (event is VideoRecordEvent.Finalize) {
+                                recording = null
+                                vm.setRecording(false)
+                                val f = outFile
+                                if (event.hasError()) {
+                                    return@start
+                                }
+                                if (f != null) {
+                                    val retr = MediaMetadataRetriever()
+                                    var actualDurationMs = 0L
+                                    try {
+                                        retr.setDataSource(f.absolutePath)
+                                        actualDurationMs = retr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                                    } finally {
+                                        try { retr.release() } catch (_: Exception) {}
+                                    }
+                                    if (actualDurationMs == 0L) actualDurationMs = elapsedMs
+                                    vm.onClipFinalized(f.absolutePath, actualDurationMs)
+                                    vm.analyzeClips()
+                                }
+                            }
+                        }
+                    } else if (recording != null) {
+                        recording?.stop()
+                    }
+                }) { Text(if (recording == null) "Record" else "Stop") }
                 Button(onClick = { galleryLauncher.launch("video/*") }) { Text("Import Video 64MiB") }
             }
         }
-        MissingViewsReviewCard(views = state.missingViews, onCapture = {})
+        MissingViewsReviewCard(views = state.missingViews, onCapture = { vm.selectTargetMissingView(it) })
         Text("Can proceed: " + state.canProceedToGeneration)
-        TextButton(onClick = onGenerate) { Text("Generate 3D") }
+        Text("Clips: " + state.clips.size)
+        TextButton(onClick = {
+            scope.launch {
+                val b64 = vm.currentBudgetedBase64()
+                val plan = com.threedphotos.app.feature.jobs.OutputPlan.SameStyleVariations(ArtStyleId.LOW_POLY, 1)
+                val frames = if (b64 != null) listOf(b64) else emptyList()
+                val job = jobCoordinator?.startBatch("pro", plan, GenerationSettings(), frames, true)
+                if (job != null) onPreview(job.id) else onGenerate()
+            }
+        }) { Text("Generate 3D") }
     }
-}
-
-// Real CameraX binding helper - uses ProcessCameraProvider with PreviewView, ImageCapture and silent VideoCapture
-fun bindCameraX(context: android.content.Context, previewView: PreviewView): ImageCapture {
-    val provider = ProcessCameraProvider.getInstance(context)
-    val imageCapture = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
-    val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-    provider.addListener({
-        val camProvider = provider.get()
-        camProvider.unbindAll()
-        camProvider.bindToLifecycle(androidx.lifecycle.LifecycleOwner::class.java as androidx.lifecycle.LifecycleOwner, androidx.camera.core.CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
-    }, context.mainExecutor)
-    return imageCapture
-}
-fun bindSilentVideoCapture(context: android.content.Context, previewView: PreviewView): VideoCapture<Recorder> {
-    val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build()
-    val videoCapture = VideoCapture.withOutput(recorder)
-    val provider = ProcessCameraProvider.getInstance(context)
-    val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-    // No withAudioEnabled, no RECORD_AUDIO
-    provider.addListener({
-        val camProvider = provider.get()
-        camProvider.unbindAll()
-        camProvider.bindToLifecycle(androidx.lifecycle.LifecycleOwner::class.java as androidx.lifecycle.LifecycleOwner, androidx.camera.core.CameraSelector.DEFAULT_BACK_CAMERA, preview, videoCapture)
-    }, context.mainExecutor)
-    return videoCapture
 }
