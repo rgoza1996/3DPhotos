@@ -63,14 +63,14 @@ class KeystoreAeadProvider(private val context: Context) : AeadProvider {
     override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray): ByteArray = aead.decrypt(ciphertext, associatedData)
 }
 
-class EncryptedSecretStore(private val context: Context, private val aead: AeadProvider) {
+open class EncryptedSecretStore(private val context: Context, private val aead: AeadProvider) {
     fun hasSecretFlow(slot: String) = context.secretsStore.data.map { it[stringPreferencesKey(slot)] != null }
     suspend fun hasSecret(slot: String): Boolean = context.secretsStore.data.first()[stringPreferencesKey(slot)] != null
     suspend fun saveSecret(slot: String, plaintext: String) {
         val ct = aead.encrypt(plaintext.toByteArray(Charsets.UTF_8), slot.toByteArray(Charsets.UTF_8))
         context.secretsStore.edit { it[stringPreferencesKey(slot)] = Base64.getEncoder().encodeToString(ct) }
     }
-    suspend fun readSecret(slot: String): String? {
+    open suspend fun readSecret(slot: String): String? {
         val b64 = context.secretsStore.data.first()[stringPreferencesKey(slot)] ?: return null
         val ct = Base64.getDecoder().decode(b64)
         return String(aead.decrypt(ct, slot.toByteArray(Charsets.UTF_8)), Charsets.UTF_8)

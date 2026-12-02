@@ -393,7 +393,7 @@ fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.j
     val snapSettings = (snapState as? SnapUiState.ReviewCapturedPhoto)?.settings ?: GenerationSettings()
     val plan = vm.buildOutputPlan()
     val isMultiClip = false
-    Column(modifier = Modifier.padding(16.dp)) {
+    Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
         Text("Snap Capture", style = MaterialTheme.typography.headlineSmall)
         Text("EXIF-normalized JPEG ≤1536px / ≤4MiB")
         if (hasPermission) {
@@ -410,6 +410,7 @@ fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.j
                 }, ctx.mainExecutor)
                 previewView
             }, modifier = Modifier.fillMaxWidth().height(280.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             Row {
                 Button(onClick = {
                     val ic = imageCapture
@@ -565,7 +566,7 @@ fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.f
         }
     }
     val startTimeRef = remember { mutableStateOf(0L) }
-    Column(modifier = Modifier.padding(16.dp)) {
+    Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
         Text("Pro Silent Walkaround", style = MaterialTheme.typography.headlineSmall)
         Text("Video-only 800ms-30s, zero audio, 7 frames/clip ≤12 budget")
         if (!hasPermission) {
@@ -585,6 +586,7 @@ fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.f
                 }, c.mainExecutor)
                 previewView
             }, modifier = Modifier.fillMaxWidth().height(280.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             ProCaptureGuideOverlay(targetMissingView = state.targetMissingView, recordingMs = elapsedMs)
             Row {
                 Button(onClick = {

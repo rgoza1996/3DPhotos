@@ -68,6 +68,55 @@ class MetaEmberProviderTest {
         assertTrue(scrubbed.contains("[REDACTED]"))
         assertTrue(scrubbed.length <= 300)
     }
+    private fun fakeSecretStore(): com.threedphotos.app.core.security.EncryptedSecretStore {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val theUnsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val ctx = unsafeClass.getMethod("allocateInstance", Class::class.java).invoke(theUnsafe, android.content.ContextWrapper::class.java) as android.content.Context
+        return object : com.threedphotos.app.core.security.EncryptedSecretStore(ctx, com.threedphotos.app.core.security.JvmAesGcmAead()) {
+            override suspend fun readSecret(slot: String): String? = "fake-test-key"
+        }
+    }
+    @Test fun providerRecordsUsageOnFinishReasonLength() = runTest {
+        var recorded: TokenUsage? = null
+        val tracker = com.threedphotos.app.provider.ember.MetaUsageTracker(null)
+        val srv = MockWebServer()
+        srv.enqueue(MockResponse().setResponseCode(200).setBody("{\"choices\":[{\"message\":{\"content\":null},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}").addHeader("Content-Type","application/json"))
+        srv.start()
+        val client = MetaModelApiClient(baseUrl = srv.url("/").toString(), onDecodedResponse = { recorded = it; tracker.record(it.promptTokens, it.completionTokens) })
+        val provider = MetaEmberProvider(fakeSecretStore(), client = client, usageTracker = tracker)
+        val res = provider.analyzeReference(AnalysisRequest("p1", CaptureMode.SNAP_PHOTO, listOf("aGVsbG8=")))
+        assertTrue(res.error is ProviderError.InvalidResponseFormat)
+        assertNotNull(recorded)
+        assertEquals(10, recorded!!.promptTokens)
+        assertEquals(5, recorded!!.completionTokens)
+        val body = srv.takeRequest().body.readUtf8()
+        assertTrue("analyzeReference should send max_tokens 4096, was: " + body, body.contains("\"max_tokens\":4096"))
+        srv.shutdown()
+    }
+    @Test fun validateConnectionUses512MaxTokens() = runTest {
+        val srv = MockWebServer()
+        srv.enqueue(MockResponse().setResponseCode(200).setBody("{\"choices\":[{\"message\":{\"content\":\"OK\"}}],\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":37}}").addHeader("Content-Type","application/json"))
+        srv.start()
+        val client = MetaModelApiClient(baseUrl = srv.url("/").toString())
+        val provider = MetaEmberProvider(fakeSecretStore(), client = client)
+        val res = provider.validateConnection()
+        assertNull(res.error)
+        val body = srv.takeRequest().body.readUtf8()
+        assertTrue("validateConnection should send max_tokens 512, was: " + body, body.contains("\"max_tokens\":512"))
+        srv.shutdown()
+    }
+    @Test fun generateAssetUses12288MaxTokens() = runTest {
+        val srv = MockWebServer()
+        srv.enqueue(MockResponse().setResponseCode(200).setBody("{\"choices\":[{\"message\":{\"content\":\"{\\\"title\\\":\\\"Mug\\\",\\\"summary\\\":\\\"mug\\\",\\\"approximations\\\":[\\\"a\\\"],\\\"code\\\":\\\"function createAsset(THREE){ return new THREE.Group(); }\\\"}\"}}],\"usage\":{\"prompt_tokens\":89,\"completion_tokens\":1970}}").addHeader("Content-Type","application/json"))
+        srv.start()
+        val client = MetaModelApiClient(baseUrl = srv.url("/").toString())
+        val provider = MetaEmberProvider(fakeSecretStore(), client = client)
+        val res = provider.generateAsset(AssetGenerationRequest("p1", OutputTargetSpec(ArtStyleId.LOW_POLY, GenerationSettings()), null, listOf("aGVsbG8=")))
+        assertNull(res.error)
+        val body = srv.takeRequest().body.readUtf8()
+        assertTrue("generateAsset should send max_tokens 12288, was: " + body, body.contains("\"max_tokens\":12288"))
+        srv.shutdown()
+    }
     @Test fun usageCostCalculation() {
         val cost = MetaUsageCalculator.costUsd(2000, 1000)
         assertEquals(0.0007, cost, 1e-9)

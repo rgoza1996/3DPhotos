@@ -93,7 +93,7 @@ class MetaModelApiClient(
     private val baseUrl: String = MetaEmberConstants.BASE_URL,
     private val okHttp: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
         .build(),
@@ -201,10 +201,13 @@ class MetaModelApiClient(
 
 class MetaEmberProvider(
     private val secretStore: EncryptedSecretStore,
-    private val client: MetaModelApiClient = MetaModelApiClient(),
+    private val client: MetaModelApiClient? = null,
     private val usageTracker: MetaUsageTracker? = null,
     private val json: Json = Json { ignoreUnknownKeys = true }
 ) : AiProvider {
+    private val effectiveClient: MetaModelApiClient by lazy {
+        client ?: MetaModelApiClient(onDecodedResponse = { usage -> usageTracker?.record(usage.promptTokens, usage.completionTokens) })
+    }
     override val providerId = MetaEmberConstants.PROVIDER_ID
     override val capabilities = ProviderCapabilities(true, false, false, true, 12, 0)
 
@@ -216,13 +219,13 @@ class MetaEmberProvider(
         val payload = buildJsonObject {
             put("model", MetaEmberConstants.MODEL_ID)
             put("temperature", 0.0)
-            put("max_tokens", 256)
+            put("max_tokens", 512)
             put("stream", false)
             putJsonArray("messages") {
                 add(buildJsonObject { put("role", "user"); put("content", "Connection check. Reply with OK.") })
             }
         }
-        val res = client.postChat(k, payload)
+        val res = effectiveClient.postChat(k, payload)
         if (res.isFailure) {
             val err = res.exceptionOrNull() as? ProviderError ?: ProviderError.NetworkTimeout()
             if (err is ProviderError) return ProviderResult(error = err)
@@ -230,7 +233,6 @@ class MetaEmberProvider(
         }
         val obj = res.getOrThrow()
         val usage = parseUsage(obj)
-        try { usageTracker?.record(usage.promptTokens, usage.completionTokens) } catch (_: Exception) {}
         return ProviderResult(value = Unit, usage = usage, provider = ProviderProvenance(PROVIDER_ID, MODEL_ID, DISPLAY_NAME))
     }
 
@@ -252,21 +254,20 @@ class MetaEmberProvider(
         val payload = buildJsonObject {
             put("model", MetaEmberConstants.MODEL_ID)
             put("temperature", 0.2)
-            put("max_tokens", 1024)
+            put("max_tokens", 4096)
             put("stream", false)
             putJsonArray("messages") {
-                add(buildJsonObject { put("role", "system"); put("content", "You are a reference analyst. Return valid JSON AnalysisResult.") })
+                add(buildJsonObject { put("role", "system"); put("content", "You are a reference analyst. Return valid JSON AnalysisResult. Be concise; output only the JSON object.") })
                 add(buildJsonObject { put("role", "user"); put("content", contentArray) })
             }
         }
-        val res = client.postChat(k, payload)
+        val res = effectiveClient.postChat(k, payload)
         if (res.isFailure) {
             val err = res.exceptionOrNull() as? ProviderError ?: ProviderError.InvalidResponseFormat()
             return ProviderResult(error = err)
         }
         val obj = res.getOrThrow()
         val usage = parseUsage(obj)
-        try { usageTracker?.record(usage.promptTokens, usage.completionTokens) } catch (_: Exception) {}
         val content = extractContent(obj)
         if (content == null) {
             val finish = (obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
@@ -306,21 +307,20 @@ class MetaEmberProvider(
         val payload = buildJsonObject {
             put("model", MetaEmberConstants.MODEL_ID)
             put("temperature", 0.4)
-            put("max_tokens", 4096)
+            put("max_tokens", 12288)
             put("stream", false)
             putJsonArray("messages") {
                 add(buildJsonObject { put("role", "system"); put("content", "You generate Three.js createAsset(THREE) code as JSON envelope.") })
                 add(buildJsonObject { put("role", "user"); put("content", contentArray) })
             }
         }
-        val res = client.postChat(k, payload)
+        val res = effectiveClient.postChat(k, payload)
         if (res.isFailure) {
             val err = res.exceptionOrNull() as? ProviderError ?: ProviderError.InvalidResponseFormat()
             return ProviderResult(error = err)
         }
         val obj = res.getOrThrow()
         val usage = parseUsage(obj)
-        try { usageTracker?.record(usage.promptTokens, usage.completionTokens) } catch (_: Exception) {}
         val content = extractContent(obj)
         if (content == null) {
             val finish = (obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("finish_reason") as? JsonPrimitive)?.contentOrNull

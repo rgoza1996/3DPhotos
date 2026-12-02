@@ -1,5 +1,7 @@
 package com.threedphotos.app.feature.presets
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -24,7 +26,9 @@ class PresetsViewModel(private val repo: PresetRepository) : ViewModel() {
 
 @Composable
 fun ArtStyleSelector(selected: ArtStyleId, onSelect: (ArtStyleId)->Unit) {
-    Row { BuiltInArtStyles.ALL.forEach { (id,_,_) -> FilterChip(selected = id==selected, onClick = { onSelect(id) }, label = { Text(id.name.lowercase()) }) } }
+    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        BuiltInArtStyles.ALL.forEach { (id,_,_) -> FilterChip(selected = id==selected, onClick = { onSelect(id) }, label = { Text(BuiltInArtStyles.displayName(id), maxLines = 1) }) }
+    }
 }
 @Composable
 fun VariationCountSelector(count: Int, onChange: (Int)->Unit) {
