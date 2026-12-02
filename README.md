@@ -26,3 +26,10 @@ Verification details (offline vs device checks honestly separated) → `docs/ver
 
 ## Trailer
 `../3DPhotos_YouTube_Trailer.mp4` (`1920×1080`, `30fps`, `H.264/yuv420p`, `AAC 48kHz stereo`, `75.60s`) deterministic local only (Blender EEVEE studio, Playwright SwiftShader WebGL over `127.0.0.1`, Pillow UI plates, `numpy/scipy` chord bed). Kept untracked outside git (`trailer_work/`).
+
+## License
+
+Copyright 2026 rgoza1996
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+Bundled third-party components (three.js, OrbitControls, GLTFExporter) remain under their own licenses; see [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
