@@ -243,7 +243,7 @@ class MetaEmberProvider(
         if (valErr != null) return ProviderResult(error = ProviderError.UnsupportedCapability())
         // multimodal content array
         val contentArray = buildJsonArray {
-            add(buildJsonObject { put("type", "text"); put("text", "Analyze this reference image and return JSON with objectLabel, summary, visibleSides, missingViews.") })
+            add(buildJsonObject { put("type", "text"); put("text", "Analyze this reference image and return ONLY this raw JSON object (no markdown fences, no prose): {\"objectLabel\":\"string\",\"summary\":\"string\",\"visibleSides\":[\"front\"],\"missingViews\":[{\"id\":\"rear\",\"targetAngle\":\"Rear view\",\"plainLanguagePrompt\":\"Capture the back side of the object\",\"priority\":\"RECOMMENDED\",\"rationale\":\"Back is occluded\"}]}. The priority field must be exactly one of REQUIRED, RECOMMENDED, or OPTIONAL.") })
             for (b64 in requestData.imageBase64List) {
                 add(buildJsonObject {
                     put("type", "image_url")
@@ -257,13 +257,13 @@ class MetaEmberProvider(
             put("max_tokens", 4096)
             put("stream", false)
             putJsonArray("messages") {
-                add(buildJsonObject { put("role", "system"); put("content", "You are a reference analyst. Return valid JSON AnalysisResult. Be concise; output only the JSON object.") })
+                add(buildJsonObject { put("role", "system"); put("content", "You are a reference analyst. Return valid JSON AnalysisResult. Be concise; output only the JSON object. Return raw JSON without markdown fences.") })
                 add(buildJsonObject { put("role", "user"); put("content", contentArray) })
             }
         }
         val res = effectiveClient.postChat(k, payload)
         if (res.isFailure) {
-            val err = res.exceptionOrNull() as? ProviderError ?: ProviderError.InvalidResponseFormat()
+            val err = res.exceptionOrNull() as? ProviderError ?: ProviderError.InvalidResponseFormat("postChat: ${res.exceptionOrNull()?.message?.take(120)}")
             return ProviderResult(error = err)
         }
         val obj = res.getOrThrow()
@@ -274,18 +274,10 @@ class MetaEmberProvider(
             return ProviderResult(error = ProviderError.InvalidResponseFormat(finish))
         }
         return try {
-            val parsed = try {
-                json.decodeFromString<AnalysisResult>(content)
-            } catch (e1: Exception) {
-                // Handle wrapped {"AnalysisResult": {...}} quirk from live muse-ember-1.0
-                try {
-                    val wrapper = json.parseToJsonElement(content).jsonObject["AnalysisResult"]
-                    if (wrapper != null) json.decodeFromJsonElement<AnalysisResult>(wrapper) else throw e1
-                } catch (_: Exception) { throw e1 }
-            }
+            val parsed = parseAnalysisResult(content)
             ProviderResult(value = parsed, usage = usage, provider = ProviderProvenance(PROVIDER_ID, MODEL_ID, DISPLAY_NAME))
         } catch (e: Exception) {
-            ProviderResult(error = ProviderError.InvalidResponseFormat())
+            ProviderResult(error = ProviderError.InvalidResponseFormat("parse: ${e.message?.take(120)}"))
         }
     }
 
@@ -316,7 +308,7 @@ class MetaEmberProvider(
         }
         val res = effectiveClient.postChat(k, payload)
         if (res.isFailure) {
-            val err = res.exceptionOrNull() as? ProviderError ?: ProviderError.InvalidResponseFormat()
+            val err = res.exceptionOrNull() as? ProviderError ?: ProviderError.InvalidResponseFormat("postChat: ${res.exceptionOrNull()?.message?.take(120)}")
             return ProviderResult(error = err)
         }
         val obj = res.getOrThrow()
@@ -326,9 +318,9 @@ class MetaEmberProvider(
             val finish = (obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
             return ProviderResult(error = ProviderError.InvalidResponseFormat(finish))
         }
-        val extracted = ThreeJsCodeExtractor.extract(content) ?: return ProviderResult(error = ProviderError.InvalidResponseFormat())
+        val extracted = ThreeJsCodeExtractor.extract(content) ?: return ProviderResult(error = ProviderError.InvalidResponseFormat("extractor: no createAsset(THREE) found"))
         val validation = ThreeJsStaticValidator.validate(extracted.code)
-        if (!validation.isValid) return ProviderResult(error = ProviderError.InvalidResponseFormat())
+        if (!validation.isValid) return ProviderResult(error = ProviderError.InvalidResponseFormat("validator: ${validation.violations.joinToString(", ").take(150)}"))
         return ProviderResult(
             value = AssetGenerationResult(extracted, usage, ProviderProvenance(PROVIDER_ID, MODEL_ID, DISPLAY_NAME)),
             usage = usage,
@@ -358,6 +350,56 @@ class MetaEmberProvider(
         val pt = u["prompt_tokens"]?.jsonPrimitive?.intOrNull ?: 0
         val ct = u["completion_tokens"]?.jsonPrimitive?.intOrNull ?: 0
         return TokenUsage(pt, ct)
+    }
+    fun parseAnalysisResult(content: String): AnalysisResult {
+        var text = content.trim()
+        if (text.startsWith("```")) {
+            val firstNewline = text.indexOf('\n')
+            if (firstNewline >= 0) text = text.substring(firstNewline + 1) else text = text.removePrefix("```")
+        }
+        if (text.endsWith("```")) text = text.substring(0, text.length - 3).trimEnd()
+        val start = text.indexOf('{')
+        val end = text.lastIndexOf('}')
+        val jsonText = if (start >= 0 && end > start) text.substring(start, end + 1) else text
+        val root = json.parseToJsonElement(jsonText).jsonObject
+        val targetObj = (root["AnalysisResult"] as? JsonObject) ?: (root["analysis"] as? JsonObject) ?: root
+        try {
+            return json.decodeFromJsonElement<AnalysisResult>(targetObj)
+        } catch (strictFailure: Exception) {
+            var failure = strictFailure
+            try {
+                val objectLabel = (targetObj["objectLabel"] as? JsonPrimitive)?.contentOrNull ?: "Object"
+                val summary = (targetObj["summary"] as? JsonPrimitive)?.contentOrNull ?: ""
+                val visibleSides = (targetObj["visibleSides"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
+                val missingArray = targetObj["missingViews"] as? JsonArray ?: JsonArray(emptyList())
+                val missingViews = missingArray.mapIndexed { idx, el ->
+                    when (el) {
+                        is JsonPrimitive -> {
+                            val str = el.contentOrNull ?: ""
+                            MissingViewRequest(id = "view_$idx", targetAngle = str, plainLanguagePrompt = "Capture the $str view", priority = ViewPriority.RECOMMENDED, rationale = "")
+                        }
+                        is JsonObject -> {
+                            val id = (el["id"] as? JsonPrimitive)?.contentOrNull ?: "view_$idx"
+                            val targetAngle = (el["targetAngle"] as? JsonPrimitive)?.contentOrNull ?: ""
+                            val plain = (el["plainLanguagePrompt"] as? JsonPrimitive)?.contentOrNull ?: ""
+                            val rationale = (el["rationale"] as? JsonPrimitive)?.contentOrNull ?: ""
+                            val rawPriority = (el["priority"] as? JsonPrimitive)?.content?.trim()?.uppercase() ?: ""
+                            val priority = when (rawPriority) {
+                                "REQUIRED", "HIGH", "CRITICAL" -> ViewPriority.REQUIRED
+                                "OPTIONAL", "LOW" -> ViewPriority.OPTIONAL
+                                else -> ViewPriority.RECOMMENDED
+                            }
+                            MissingViewRequest(id = id, targetAngle = targetAngle, plainLanguagePrompt = plain, priority = priority, rationale = rationale)
+                        }
+                        else -> MissingViewRequest(id = "view_$idx", targetAngle = "", plainLanguagePrompt = "", priority = ViewPriority.RECOMMENDED, rationale = "")
+                    }
+                }
+                return AnalysisResult(objectLabel = objectLabel, summary = summary, visibleSides = visibleSides, missingViews = missingViews)
+            } catch (tolerantFailure: Exception) {
+                failure = tolerantFailure
+                throw failure
+            }
+        }
     }
     companion object { const val PROVIDER_ID = "muse-ember"; const val DISPLAY_NAME = "Meta Muse Ember"; const val MODEL_ID = "muse-ember-1.0" }
 }

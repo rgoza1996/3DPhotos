@@ -117,6 +117,52 @@ class MetaEmberProviderTest {
         assertTrue("generateAsset should send max_tokens 12288, was: " + body, body.contains("\"max_tokens\":12288"))
         srv.shutdown()
     }
+    @Test fun analyzeReferenceSucceedsWithFencedJson() = runTest {
+        val srv = MockWebServer()
+        srv.enqueue(MockResponse().setResponseCode(200).setBody("{\"choices\":[{\"message\":{\"content\":\"```json\\n{\\\"objectLabel\\\":\\\"Mug\\\",\\\"summary\\\":\\\"a mug\\\",\\\"visibleSides\\\":[\\\"front\\\"],\\\"missingViews\\\":[{\\\"id\\\":\\\"rear\\\",\\\"targetAngle\\\":\\\"Rear view\\\",\\\"plainLanguagePrompt\\\":\\\"Capture the back side of the object\\\",\\\"priority\\\":\\\"RECOMMENDED\\\",\\\"rationale\\\":\\\"Back is occluded\\\"}]}\\n```\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}").addHeader("Content-Type","application/json"))
+        srv.start()
+        val provider = MetaEmberProvider(fakeSecretStore(), client = MetaModelApiClient(baseUrl = srv.url("/").toString()))
+        val res = provider.analyzeReference(AnalysisRequest("p1", CaptureMode.SNAP_PHOTO, listOf("aGVsbG8=")))
+        assertNull(res.error)
+        assertEquals("Mug", res.value!!.objectLabel)
+        assertEquals(ViewPriority.RECOMMENDED, res.value!!.missingViews.first().priority)
+        srv.shutdown()
+    }
+    @Test fun analyzeReferenceSucceedsWithStringMissingViews() = runTest {
+        val srv = MockWebServer()
+        srv.enqueue(MockResponse().setResponseCode(200).setBody("{\"choices\":[{\"message\":{\"content\":\"{\\\"objectLabel\\\":\\\"Mug\\\",\\\"summary\\\":\\\"a mug\\\",\\\"visibleSides\\\":[\\\"front\\\"],\\\"missingViews\\\":[\\\"back\\\",\\\"bottom\\\"]}\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}").addHeader("Content-Type","application/json"))
+        srv.start()
+        val provider = MetaEmberProvider(fakeSecretStore(), client = MetaModelApiClient(baseUrl = srv.url("/").toString()))
+        val res = provider.analyzeReference(AnalysisRequest("p1", CaptureMode.SNAP_PHOTO, listOf("aGVsbG8=")))
+        assertNull(res.error)
+        assertEquals(listOf("back", "bottom"), res.value!!.missingViews.map { it.targetAngle })
+        assertTrue(res.value!!.missingViews.all { it.priority == ViewPriority.RECOMMENDED })
+        srv.shutdown()
+    }
+    @Test fun analyzeReferenceSucceedsWithLowercasePrioritiesAndOmittedId() = runTest {
+        val srv = MockWebServer()
+        srv.enqueue(MockResponse().setResponseCode(200).setBody("{\"choices\":[{\"message\":{\"content\":\"{\\\"objectLabel\\\":\\\"Mug\\\",\\\"summary\\\":\\\"a mug\\\",\\\"visibleSides\\\":[\\\"front\\\"],\\\"missingViews\\\":[{\\\"targetAngle\\\":\\\"Rear view\\\",\\\"plainLanguagePrompt\\\":\\\"Capture the back\\\",\\\"priority\\\":\\\"high\\\",\\\"rationale\\\":\\\"r1\\\"},{\\\"targetAngle\\\":\\\"Top view\\\",\\\"plainLanguagePrompt\\\":\\\"Capture the top\\\",\\\"priority\\\":\\\"required\\\",\\\"rationale\\\":\\\"r2\\\"}]}\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}").addHeader("Content-Type","application/json"))
+        srv.start()
+        val provider = MetaEmberProvider(fakeSecretStore(), client = MetaModelApiClient(baseUrl = srv.url("/").toString()))
+        val res = provider.analyzeReference(AnalysisRequest("p1", CaptureMode.SNAP_PHOTO, listOf("aGVsbG8=")))
+        assertNull(res.error)
+        assertTrue(res.value!!.missingViews.all { it.priority == ViewPriority.REQUIRED })
+        assertTrue(res.value!!.missingViews.all { it.id.isNotBlank() })
+        srv.shutdown()
+    }
+    @Test fun generateAssetSurfacesValidatorViolations() = runTest {
+        val srv = MockWebServer()
+        srv.enqueue(MockResponse().setResponseCode(200).setBody("{\"choices\":[{\"message\":{\"content\":\"{\\\"title\\\":\\\"Evil\\\",\\\"summary\\\":\\\"evil\\\",\\\"approximations\\\":[\\\"a\\\"],\\\"code\\\":\\\"function createAsset(THREE){ fetch('http://evil'); return new THREE.Group(); }\\\"}\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}").addHeader("Content-Type","application/json"))
+        srv.start()
+        val provider = MetaEmberProvider(fakeSecretStore(), client = MetaModelApiClient(baseUrl = srv.url("/").toString()))
+        val res = provider.generateAsset(AssetGenerationRequest("p1", OutputTargetSpec(ArtStyleId.LOW_POLY, GenerationSettings()), null, listOf("aGVsbG8=")))
+        assertTrue(res.error is ProviderError.InvalidResponseFormat)
+        val reason = (res.error as ProviderError.InvalidResponseFormat).finishReason
+        assertNotNull(reason)
+        assertFalse(reason == "null")
+        assertTrue("expected validator reason, was: " + reason, reason!!.startsWith("validator:"))
+        srv.shutdown()
+    }
     @Test fun usageCostCalculation() {
         val cost = MetaUsageCalculator.costUsd(2000, 1000)
         assertEquals(0.0007, cost, 1e-9)
