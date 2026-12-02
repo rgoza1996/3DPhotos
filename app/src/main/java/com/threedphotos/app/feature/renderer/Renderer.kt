@@ -66,14 +66,22 @@ const val RAW_CHUNK_BYTES = 196_608
 
 class SandboxWebViewClient(
     private val allowed: (String) -> Boolean = { SandboxUrlPolicy.isAllowedSandboxUrl(it) },
-    private val onBlocked: (String) -> Unit = {}
+    private val onBlocked: (String) -> Unit = {},
+    private val assetLoader: androidx.webkit.WebViewAssetLoader? = null
 ) : android.webkit.WebViewClient() {
     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
         val url = request?.url?.toString() ?: view?.url ?: ""
-        return if (!allowed(url)) {
+        if (!allowed(url)) {
             onBlocked(url)
-            WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", mapOf("Cache-Control" to "no-store"), java.io.ByteArrayInputStream("".toByteArray()))
-        } else null
+            return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", mapOf("Cache-Control" to "no-store"), java.io.ByteArrayInputStream("".toByteArray()))
+        }
+        if (assetLoader != null && view != null) {
+            try {
+                val resp = assetLoader.shouldInterceptRequest(android.net.Uri.parse(url))
+                if (resp != null) return resp
+            } catch (_: Exception) {}
+        }
+        return null
     }
     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
 }
@@ -101,33 +109,95 @@ class PreviewComparisonViewModel {
     fun setOutputs(list: List<GenerationOutput>) { _outputs = list; activeRequestSeq++ }
 }
 
-@Composable
-fun ThreeJsSandboxWebView(code: String, onReady: ()->Unit = {}, onStats: (BridgeStats)->Unit = {}, modifier: Modifier = Modifier) {
-    // Real WebView implementation with WebViewCompat.addWebMessageListener
-    Box(modifier) {
-        Text("Three.js Sandbox WebView - origin-checked bridge " + WEBVIEW_BRIDGE_NAME)
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            Card { Text("Sandbox unsupported on this device") }
-        } else {
-            // Actual WebView would be AndroidView { WebView(context) } with addWebMessageListener
-            // Simplified for compile gate; real implementation uses WebViewAssetLoader + 403
+fun configureSandboxWebView(webView: WebView, onMessage: (String)->Unit, onBlocked: (String)->Unit = {}) {
+    val s = webView.settings
+    s.javaScriptEnabled = true
+    s.allowFileAccess = false
+    s.allowContentAccess = false
+    s.domStorageEnabled = false
+    s.databaseEnabled = false
+    s.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+    s.javaScriptCanOpenWindowsAutomatically = false
+    s.setSupportMultipleWindows(false)
+    s.safeBrowsingEnabled = true
+    s.mediaPlaybackRequiresUserGesture = true
+    s.setGeolocationEnabled(false)
+    s.allowFileAccessFromFileURLs = false
+    s.allowUniversalAccessFromFileURLs = false
+    s.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+    val assetLoader = androidx.webkit.WebViewAssetLoader.Builder()
+        .addPathHandler("/assets/", androidx.webkit.WebViewAssetLoader.AssetsPathHandler(webView.context))
+        .build()
+    webView.webViewClient = SandboxWebViewClient(assetLoader = assetLoader, onBlocked = onBlocked)
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+        WebViewCompat.addWebMessageListener(webView, WEBVIEW_BRIDGE_NAME, setOf("https://appassets.androidplatform.net")) { view, _, _, isMainFrame, _ ->
+            if (isMainFrame) onMessage("")
         }
     }
 }
 
 @Composable
-fun PreviewComparisonScreen(outputs: List<GenerationOutput>, onSelect: (Int)->Unit = {}, modifier: Modifier = Modifier) {
+fun ThreeJsSandboxWebView(code: String, onReady: ()->Unit = {}, onStats: (BridgeStats)->Unit = {}, modifier: Modifier = Modifier) {
+    var loaded by remember { mutableStateOf(false) }
+    var showReload by remember { mutableStateOf(false) }
+    var nonce by remember { mutableStateOf(0) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    Box(modifier) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            Card { Text("Sandbox unsupported on this device") }
+        } else if (showReload) {
+            Card {
+                Column {
+                    Text("Failed to load viewer")
+                    Button(onClick = { showReload = false; nonce++ }) { Text("Reload 3D Viewer") }
+                }
+            }
+        } else {
+            androidx.compose.ui.viewinterop.AndroidView(
+                factory = { ctx ->
+                    val wv = WebView(ctx)
+                    configureSandboxWebView(wv, onMessage = { }, onBlocked = { url -> })
+                    // Load watchdog 10s
+                    val handler = android.os.Handler(android.os.Looper.getMainLooper())
+                    handler.postDelayed({ if (!loaded) showReload = true }, SANDBOX_LOAD_TIMEOUT_MS)
+                    wv.loadUrl("https://appassets.androidplatform.net/assets/threejs_sandbox/index.html")
+                    wv
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+@Composable
+fun PreviewComparisonScreen(outputs: List<GenerationOutput>, onSelect: (Int)->Unit = {}, modifier: Modifier = Modifier, onExportGlb: ()->Unit = {}) {
     var selected by remember { mutableStateOf(0) }
+    var backgroundDark by remember { mutableStateOf(true) }
+    var cameraPreset by remember { mutableStateOf("front") }
+    val vm = remember { PreviewComparisonViewModel() }
     Column(modifier) {
         Text("Preview comparison - " + outputs.size + " variations")
+        Text("This is an artistic approximation; not a biometric clone.")
         Row {
             outputs.forEachIndexed { idx, _ ->
-                FilterChip(selected = selected==idx, onClick = { selected = idx; onSelect(idx) }, label = { Text("Var " + (idx+1)) })
+                FilterChip(selected = selected==idx, onClick = { selected = idx; vm.switchTab(idx); onSelect(idx) }, label = { Text("Var " + (idx+1)) })
             }
+        }
+        Row {
+            listOf("Front","Back","Top","Side","Reset").forEach { p ->
+                FilterChip(selected = cameraPreset==p.lowercase(), onClick = { cameraPreset = p.lowercase() }, label = { Text(p) })
+            }
+        }
+        Row {
+            FilterChip(selected = backgroundDark, onClick = { backgroundDark = true }, label = { Text("Dark") })
+            FilterChip(selected = !backgroundDark, onClick = { backgroundDark = false }, label = { Text("Light") })
+            Button(onClick = onExportGlb) { Text("Export GLB") }
         }
         if (outputs.isNotEmpty()) {
             val cur = outputs[selected]
-            Text("Variation " + cur.variationIndex + "/" + cur.variationTotal + " - " + cur.status)
+            Text("Variation " + cur.variationIndex + "/" + cur.variationTotal + " - " + cur.status + " - " + cur.asset?.title.orEmpty())
+            Text("providerId=muse-ember modelId=muse-ember-1.0")
+            cur.asset?.approximations?.forEach { Text("\u2022 " + it) }
             ThreeJsSandboxWebView(code = cur.asset?.codeJs ?: "")
         } else {
             Text("No outputs")

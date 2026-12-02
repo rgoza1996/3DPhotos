@@ -1,11 +1,19 @@
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/OrbitControls.js';
+import { GLTFExporter } from './vendor/GLTFExporter.js';
 const bridge = globalThis.threedphotosBridge;
 try { delete globalThis.threedphotosBridge; } catch(_){}
 try { globalThis.threedphotosBridge = undefined; } catch(_){}
 try { globalThis.fetch = undefined; globalThis.XMLHttpRequest = undefined; globalThis.WebSocket = undefined; globalThis.EventSource = undefined; globalThis.localStorage = undefined; globalThis.sessionStorage = undefined; globalThis.indexedDB = undefined; } catch(_){}
 const safeDocument = Object.freeze({ createElement: (tag)=> { if(tag!=='canvas') throw new Error('only canvas'); return document.createElement('canvas'); } });
-import * as THREE from 'three';
-import { OrbitControls } from './vendor/OrbitControls.js';
-import { GLTFExporter } from './vendor/GLTFExporter.js';
+const capturedBridge = bridge;
+try { Object.defineProperty(globalThis, 'threedphotosBridge', { value: undefined, configurable: false, writable: false }); } catch(_){}
+function bridgeSend(msg){
+  try {
+    if (capturedBridge && capturedBridge.postMessage) capturedBridge.postMessage(JSON.stringify(msg), '*');
+  } catch(_){}
+  try { window.parent.postMessage(JSON.stringify(msg), '*'); } catch(_){}
+}
 const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
 renderer.setSize(innerWidth, innerHeight);
 document.getElementById('app').appendChild(renderer.domElement);
@@ -22,7 +30,7 @@ const dir = new THREE.DirectionalLight(0xffffff,1.2);
 dir.position.set(3,5,2);
 lightingRig.add(hemi,dir); scene.add(lightingRig);
 const gridHelper = new THREE.GridHelper(4, 8, 0x444444, 0x222222); scene.add(gridHelper);
-function send(msg){ if(bridge && bridge.postMessage) bridge.postMessage(JSON.stringify(msg), '*'); }
+function send(msg){ if(capturedBridge && capturedBridge.postMessage) capturedBridge.postMessage(JSON.stringify(msg), '*'); }
 function disposeTree(root){
   root.traverse(o=>{
     if(o.geometry) o.geometry.dispose();
@@ -88,13 +96,25 @@ async function exportGlb(exportId, requestSeq){
     send({type:'exportComplete', exportId, byteLength:bytes.length, totalChunks:total});
   }catch(e){ send({type:'exportError', exportId, code:'EXPORT_FAILED', message:String(e).slice(0,300)}); }
 }
-window.addEventListener('message', (ev)=>{
-  let msg; try{ msg= typeof ev.data==='string'? JSON.parse(ev.data): ev.data; }catch(_){ return; }
+function handleMessage(msg){
+  if(!msg || typeof msg.type !== 'string') return;
   if(msg.type==='loadAsset') loadAsset(msg.code, msg.requestSeq);
   else if(msg.type==='resetCamera'){ camera.position.set(2,2,3); controls.update(); }
   else if(msg.type==='setCameraView') setCameraView(msg.preset);
   else if(msg.type==='setBackground'){ scene.background=new THREE.Color(msg.backgroundHex); }
   else if(msg.type==='exportGlb') exportGlb(msg.exportId, msg.requestSeq);
+}
+// Dual listener: WebViewCompat.addWebMessageListener via bridge.onmessage AND window message for local verification
+try {
+  if (capturedBridge && capturedBridge.onmessage !== undefined) {
+    const prev = capturedBridge.onmessage;
+    capturedBridge.onmessage = (ev)=>{ try{ handleMessage(typeof ev.data==='string'? JSON.parse(ev.data): ev.data);}catch(_){} if(prev) try{prev(ev);}catch(_){} };
+  }
+} catch(_){}
+window.addEventListener('message', (ev)=>{
+  let msg; try{ msg= typeof ev.data==='string'? JSON.parse(ev.data): ev.data; }catch(_){ return; }
+  if (ev.source !== window.parent && ev.source !== window) return;
+  handleMessage(msg);
 });
 renderer.setAnimationLoop(()=>{ controls.update(); renderer.render(scene,camera); });
 send({type:'sandboxReady', protocolVersion:'1.0', threeVersion: THREE.REVISION});

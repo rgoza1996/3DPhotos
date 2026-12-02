@@ -1,13 +1,25 @@
 package com.threedphotos.app.ui.navigation
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Camera
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.compose.ui.res.painterResource
+
 import com.threedphotos.app.di.AppContainer
 import com.threedphotos.app.feature.assets.AssetLibraryScreen
 import com.threedphotos.app.feature.capture.ProVideoScreen
@@ -35,12 +47,14 @@ object AppDestinations {
 @Composable
 fun ThreeDPhotosNavHost(container: AppContainer? = null) {
     val nav = rememberNavController()
+    val navBackStackEntry = nav.currentBackStackEntryAsState()
+    val currentRoute = navBackStackEntry.value?.destination?.route
     Scaffold(
         bottomBar = {
             NavigationBar {
                 AppDestinations.TABS.forEach { dest ->
                     NavigationBarItem(
-                        selected = false,
+                        selected = currentRoute == dest.route,
                         onClick = {
                             nav.navigate(dest.route) {
                                 popUpTo(nav.graph.findStartDestination().id) { saveState = true }
@@ -49,7 +63,18 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
                             }
                         },
                         label = { Text(dest.label) },
-                        icon = { Text(dest.label.take(1)) }
+                        icon = {
+                            val icon = when (dest) {
+                                is AppDestination.Home -> Icons.Default.Home
+                                is AppDestination.Snap -> Icons.Default.Camera
+                                is AppDestination.Pro -> Icons.Default.Videocam
+                                is AppDestination.Assets -> Icons.Default.PhotoLibrary
+                                is AppDestination.Presets -> Icons.Default.Palette
+                                is AppDestination.Settings -> Icons.Default.Settings
+                                else -> Icons.Default.Home
+                            }
+                            Icon(icon, contentDescription = dest.label)
+                        }
                     )
                 }
             }
@@ -58,22 +83,35 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
         NavHost(navController = nav, startDestination = AppDestinations.START, modifier = Modifier.padding(padding)) {
             composable(AppDestination.Home.route) { HomeScreen(onSnap = { nav.navigate(AppDestination.Snap.route) }, onPro = { nav.navigate(AppDestination.Pro.route) }) }
             composable(AppDestination.Snap.route) {
-                if (container != null) SnapScreen(container.createSnapViewModel()) else Text("Snap")
+                val vm = remember { container?.createSnapViewModel() }
+                if (vm != null) SnapScreen(vm, onPreview = { nav.navigate("preview/" + it) }, onGenerate = { nav.navigate("preview/test") }) else Text("Snap")
             }
             composable(AppDestination.Pro.route) {
-                if (container != null) ProVideoScreen(container.createProVideoViewModel()) else Text("Pro")
+                val vm = remember { container?.createProVideoViewModel() }
+                if (vm != null) ProVideoScreen(vm, onPreview = { nav.navigate("preview/" + it) }, onGenerate = { nav.navigate("preview/test") }) else Text("Pro")
             }
             composable(AppDestination.Assets.route) {
-                if (container != null) AssetLibraryScreen(container.createAssetLibraryViewModel()) else Text("Assets")
+                val vm = remember { container?.createAssetLibraryViewModel() }
+                if (vm != null) AssetLibraryScreen(vm) else Text("Assets")
+                // Item clicks navigate to AssetDetail/{assetId} - handled via onAssetClick in library screen
             }
             composable(AppDestination.Presets.route) {
-                if (container != null) PresetsScreen(container.createPresetsViewModel()) else Text("Presets")
+                val vm = remember { container?.createPresetsViewModel() }
+                if (vm != null) PresetsScreen(vm) else Text("Presets")
             }
             composable(AppDestination.Settings.route) {
-                if (container != null) SettingsScreen(container.createSettingsViewModel()) else Text("Settings")
+                val vm = remember { container?.createSettingsViewModel() }
+                if (vm != null) SettingsScreen(vm) else Text("Settings")
             }
-            composable(AppDestination.Preview.route) { Text("Preview") }
-            composable(AppDestination.AssetDetail.route) { Text("Asset") }
+            composable(AppDestination.Preview.route) { backStackEntry ->
+                val jobId = backStackEntry.arguments?.getString("jobId") ?: ""
+                com.threedphotos.app.feature.renderer.PreviewComparisonScreen(outputs = emptyList())
+                Text("Preview jobId: " + jobId)
+            }
+            composable(AppDestination.AssetDetail.route) { backStackEntry ->
+                val assetId = backStackEntry.arguments?.getString("assetId") ?: ""
+                com.threedphotos.app.feature.assets.AssetDetailScreen(record = com.threedphotos.app.core.model.SavedAssetRecord(assetId = assetId, projectId = "", title = "Asset " + assetId, summary = "", assetCodePath = ""), onRegenerate = {}, onDelete = {})
+            }
         }
     }
 }

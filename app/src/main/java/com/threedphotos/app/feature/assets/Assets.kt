@@ -14,7 +14,7 @@ class AssetLibraryViewModel(private val repo: ProjectRepository) : ViewModel() {
     val assets: StateFlow<List<SavedAssetRecord>> = _assets
     init { refresh() }
     fun refresh() { _assets.value = repo.list().sortedByDescending { it.createdAtEpochMs } }
-    fun rename(assetId: String, newTitle: String) { if (newTitle.isBlank()) return }
+    fun rename(assetId: String, newTitle: String) { if (newTitle.isBlank()) return; repo.renameAsset(assetId, newTitle); refresh() }
     fun delete(assetId: String) { repo.deleteAsset(assetId); refresh() }
     fun cachedGlbValid(path: String?): Boolean {
         if (path.isNullOrBlank()) return false

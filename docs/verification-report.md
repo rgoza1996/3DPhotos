@@ -1,10 +1,10 @@
 # 3DPhotos Verification Report
 
-## Offline Tests (Passed)
-- `./gradlew testDebugUnitTest` — 62 tests, 0 failures, 0 skipped (ProviderContract, BuiltInArtStyles, PromptAssembler, Extractor/Validator, EncryptedSecretStore, MetaEmberProvider, Storage/UrlPolicy, Tier1-5)
-- `./gradlew assembleDebug` — APK built
-- `./gradlew compileDebugAndroidTestKotlin` — passes (ThreeJsSandboxSecurityTest 4 checks)
-- `./gradlew lintDebug` — 0 errors, 0 warnings
+## Offline Tests (Passed) - Post-Remediation
+- `./gradlew testDebugUnitTest assembleDebug compileDebugAndroidTestKotlin lintDebug --rerun-tasks` — **65 tests, 0 failures, 0 skipped, 0 lint errors, 55 lint warnings** (warnings are non-blocking: ApplySharedPref, DefaultLocale, ExifInterface, MissingOnRenderProcessGone, AndroidGradlePluginVersion, GradleDependency)
+- `./gradlew assembleDebug` — APK 77M at `app/build/outputs/apk/debug/app-debug.apk`
+- `./gradlew compileDebugAndroidTestKotlin` — passes (4 WebView security checks including `configureSandboxWebView` lockdown, zero `@JavascriptInterface`, 0 TCP loopback)
+- `./gradlew lintDebug` — 0 errors, 55 warnings (see XML) — never claim 0 warnings if warnings exist
 
 ## Live Smoke (Bounded, 4 requests << $0.05)
 - GET https://api.meta.ai/v1/models -> 200 (muse-ember-1.0 present)

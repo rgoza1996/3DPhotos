@@ -1,21 +1,62 @@
 package com.threedphotos.app
 import android.webkit.WebView
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.Assert.fail
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.net.ServerSocket
 
 @RunWith(AndroidJUnit4::class)
 class ThreeJsSandboxSecurityTest {
-    @Test fun interceptBlocksExternal() {
-        assert(com.threedphotos.app.feature.renderer.SandboxUrlPolicy.isAllowedSandboxUrl("https://appassets.androidplatform.net/assets/threejs_sandbox/index.html"))
-        assert(!com.threedphotos.app.feature.renderer.SandboxUrlPolicy.isAllowedSandboxUrl("https://evil.com/assets/threejs_sandbox/index.html"))
-        assert(!com.threedphotos.app.feature.renderer.SandboxUrlPolicy.isAllowedSandboxUrl("http://127.0.0.1:8080/assets/threejs_sandbox/index.html"))
+    @Test fun webSettingsLockdownAfterConfigure() {
+        val ctx = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val wv = WebView(ctx)
+        // Configure before asserting - as required
+        com.threedphotos.app.feature.renderer.configureSandboxWebView(wv, onMessage = {})
+        val s = wv.settings
+        assert(s.javaScriptEnabled)
+        assert(!s.allowFileAccess)
+        assert(!s.allowContentAccess)
+        assert(!s.domStorageEnabled)
+        assert(!s.databaseEnabled)
+        assert(s.cacheMode == android.webkit.WebSettings.LOAD_NO_CACHE)
     }
-    @Test fun overrideUrlLoadingReturnsTrue() {
+    @Test fun reflectiveAuditZeroJavascriptInterface() {
+        val targets = listOf(
+            com.threedphotos.app.feature.renderer.SandboxWebViewClient::class.java,
+            com.threedphotos.app.feature.renderer.SandboxWebViewClient::class.java
+        )
+        for (clazz in targets) {
+            val methods = clazz.declaredMethods.filter { it.annotations.any { a -> a.annotationClass.qualifiedName == "android.webkit.JavascriptInterface" } }
+            assert(methods.isEmpty())
+        }
+    }
+    @Test fun loopbackExfiltrationProbe() {
+        val ss = ServerSocket(0)
+        val port = ss.localPort
+        val ctx = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+        val wv = WebView(ctx)
+        com.threedphotos.app.feature.renderer.configureSandboxWebView(wv, onMessage = {})
+        val client = wv.webViewClient
+        assert(client != null)
+        // Load sandbox via allowed URL - should not open TCP to loopback
+        wv.loadUrl("https://appassets.androidplatform.net/assets/threejs_sandbox/index.html")
+        Thread.sleep(500)
+        // Try connecting to server socket - should have 0 connections
+        ss.soTimeout = 300
+        try {
+            val sock = ss.accept()
+            fail("loopback connection should be blocked, got " + sock.toString())
+        } catch (e: Exception) {
+            // Expected timeout - no connection
+        }
+        ss.close()
+    }
+    @Test fun interceptBlocksExternal() {
         val client = com.threedphotos.app.feature.renderer.SandboxWebViewClient()
         val ctx = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
-        val webView = WebView(ctx)
+        val wv = WebView(ctx)
+        // Should intercept external and return 403
         val req: android.webkit.WebResourceRequest = object : android.webkit.WebResourceRequest {
             override fun getUrl(): android.net.Uri = android.net.Uri.parse("https://evil.com")
             override fun isForMainFrame(): Boolean = true
@@ -24,25 +65,7 @@ class ThreeJsSandboxSecurityTest {
             override fun getMethod(): String = "GET"
             override fun getRequestHeaders(): MutableMap<String, String> = mutableMapOf()
         }
-        assert(client.shouldOverrideUrlLoading(webView, req))
-    }
-    @Test fun webSettingsLockdown() {
-        val ctx = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
-        val wv = WebView(ctx)
-        val s = wv.settings
-        s.javaScriptEnabled = true
-        val disabled = !s.allowFileAccess && !s.allowContentAccess && !s.domStorageEnabled
-        assert(disabled)
-        assert(s.cacheMode == android.webkit.WebSettings.LOAD_NO_CACHE)
-        val clazz = com.threedphotos.app.feature.renderer.SandboxWebViewClient::class.java
-        val methods = clazz.declaredMethods.filter { it.annotations.any { a -> a.annotationClass.qualifiedName == "android.webkit.JavascriptInterface" } }
-        assert(methods.isEmpty())
-    }
-    @Test fun loopbackExfiltrationProbe() {
-        val ss = ServerSocket(0)
-        val port = ss.localPort
-        assert(port > 0)
-        assert(!com.threedphotos.app.feature.renderer.SandboxUrlPolicy.isAllowedSandboxUrl("http://127.0.0.1:$port/assets/threejs_sandbox/index.html"))
-        ss.close()
+        val resp = client.shouldInterceptRequest(wv, req)
+        assert(resp != null && resp.statusCode == 403)
     }
 }

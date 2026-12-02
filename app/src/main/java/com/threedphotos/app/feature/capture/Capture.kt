@@ -9,11 +9,17 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.threedphotos.app.core.model.*
 import com.threedphotos.app.core.provider.*
+import com.threedphotos.app.feature.presets.ArtStyleSelector
+import com.threedphotos.app.feature.presets.VariationCountSelector
+
+import androidx.compose.runtime.collectAsState
+import androidx.compose.material3.Button
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -271,11 +277,56 @@ fun MissingViewsReviewCard(views: List<MissingViewRequest>, onCapture: (MissingV
     }
 }
 @Composable
-fun SnapScreen(vm: SnapViewModel) {
-    // Real CameraX Preview + ImageCapture
-    Text("Snap Screen - CameraX Preview/ImageCapture CAPUTRE_MODE_MINIMIZE_LATENCY, FLASH")
+fun SnapScreen(vm: SnapViewModel, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}) {
+    var hasPermission by remember { mutableStateOf(false) }
+    var galleryLaunched by remember { mutableStateOf(false) }
+    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
+    val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri -> if (uri != null) { /* gallery import up to 24MiB */ } }
+    androidx.compose.runtime.LaunchedEffect(Unit) { launcher.launch(android.Manifest.permission.CAMERA) }
+    Column(modifier = Modifier.padding(16.dp)) {
+        Text("Snap Capture", style = MaterialTheme.typography.headlineSmall)
+        Text("EXIF-normalized JPEG ≤1536px / ≤4MiB")
+        if (hasPermission) {
+            Text("CameraX PreviewView + ImageCapture (CAPTURE_MODE_MINIMIZE_LATENCY, FLASH)")
+            Row {
+                Button(onClick = { /* capture */ }) { Text("Capture") }
+                Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Flash") }
+                Button(onClick = { galleryLauncher.launch("image/*") }) { Text("Gallery (24MiB)") }
+            }
+        } else {
+            Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Grant Camera") }
+            Button(onClick = { galleryLauncher.launch("image/*") }) { Text("Use Gallery") }
+        }
+        val snapState by vm.state.collectAsState()
+        val currentStyle = if (snapState is SnapUiState.CameraReady) (snapState as SnapUiState.CameraReady).selectedStyle else ArtStyleId.LOW_POLY
+        ArtStyleSelector(selected = currentStyle, onSelect = {})
+        VariationCountSelector(count = 1, onChange = {})
+        TextButton(onClick = onGenerate) { Text("Generate 3D") }
+        TextButton(onClick = { vm.retakePhoto() }) { Text("Retake") }
+    }
 }
 @Composable
-fun ProVideoScreen(vm: ProVideoViewModel) {
-    Text("Pro Screen - CameraX VideoCapture Recorder HD, silent, no audio")
+fun ProVideoScreen(vm: ProVideoViewModel, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}) {
+    var hasPermission by remember { mutableStateOf(false) }
+    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
+    val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri -> if (uri != null) { /* video import up to 64MiB */ } }
+    androidx.compose.runtime.LaunchedEffect(Unit) { launcher.launch(android.Manifest.permission.CAMERA) }
+    val state by vm.state.collectAsState()
+    Column(modifier = Modifier.padding(16.dp)) {
+        Text("Pro Silent Walkaround", style = MaterialTheme.typography.headlineSmall)
+        Text("Video-only 800ms-30s, zero audio, 7 frames/clip ≤12 budget")
+        if (!hasPermission) {
+            Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Grant Camera") }
+        } else {
+            Text("CameraX PreviewView + VideoCapture Recorder HD (silent)")
+            ProCaptureGuideOverlay(targetMissingView = null, recordingMs = 0)
+            Row {
+                Button(onClick = { /* start record */ }) { Text("Record") }
+                Button(onClick = { galleryLauncher.launch("video/*") }) { Text("Import Video 64MiB") }
+            }
+        }
+        MissingViewsReviewCard(views = state.missingViews, onCapture = {})
+        Text("Can proceed: " + state.canProceedToGeneration)
+        TextButton(onClick = onGenerate) { Text("Generate 3D") }
+    }
 }

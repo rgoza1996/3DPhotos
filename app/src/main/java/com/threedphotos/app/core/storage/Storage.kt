@@ -147,6 +147,7 @@ interface ProjectIndex {
     fun listAssets(): List<SavedAssetRecord>
     fun deleteAsset(assetId: String)
     fun getAsset(assetId: String): SavedAssetRecord?
+    fun renameAsset(assetId: String, newTitle: String)
 }
 
 class SqliteProjectIndex(private val helper: ProjectDatabaseHelper) : ProjectIndex {
@@ -219,6 +220,7 @@ class SqliteProjectIndex(private val helper: ProjectDatabaseHelper) : ProjectInd
         return out
     }
     override fun deleteAsset(assetId: String) { helper.writableDatabase.use { it.delete("assets","assetId=?", arrayOf(assetId)) } }
+    override fun renameAsset(assetId: String, newTitle: String) { helper.writableDatabase.use { db -> val cv = ContentValues().apply { put("title", newTitle) }; db.update("assets", cv, "assetId=?", arrayOf(assetId)) } }
     override fun getAsset(assetId: String): SavedAssetRecord? = helper.readableDatabase.use { db ->
         val c = db.rawQuery("SELECT * FROM assets WHERE assetId=?", arrayOf(assetId))
         if (c.moveToFirst()) { val r = rowToRecord(c); c.close(); r } else { c.close(); null }
@@ -248,6 +250,12 @@ class FileBackedProjectIndex(private val filesDir: File) : ProjectIndex {
     override fun deleteAsset(assetId: String) {
         listAssets().firstOrNull { it.assetId == assetId }?.let { val dir = File(filesDir, "projects/" + it.projectId + "/outputs/" + it.assetId); dir.deleteRecursively() }
     }
+    override fun renameAsset(assetId: String, newTitle: String) {
+        val rec = listAssets().firstOrNull { it.assetId == assetId } ?: return
+        val updated = rec.copy(title = newTitle, updatedAtEpochMs = System.currentTimeMillis())
+        val dir = File(filesDir, "projects/" + rec.projectId + "/outputs/" + rec.assetId)
+        File(dir, "asset_meta.json").writeText(json.encodeToString(SavedAssetRecord.serializer(), updated))
+    }
     override fun getAsset(assetId: String): SavedAssetRecord? = listAssets().firstOrNull { it.assetId == assetId }
 }
 
@@ -260,4 +268,5 @@ class ProjectRepository(private val index: ProjectIndex, private val mediaStore:
     }
     fun list(): List<SavedAssetRecord> = index.listAssets()
     fun deleteAsset(assetId: String) { index.deleteAsset(assetId) }
+    fun renameAsset(assetId: String, newTitle: String) { index.renameAsset(assetId, newTitle.trim().takeIf{it.isNotBlank()} ?: return) }
 }

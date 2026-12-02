@@ -4,6 +4,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.google.crypto.tink.Aead
+import com.google.crypto.tink.KeyTemplates
 import com.google.crypto.tink.aead.AeadConfig
 import com.google.crypto.tink.integration.android.AndroidKeysetManager
 import kotlinx.coroutines.flow.first
@@ -37,9 +38,11 @@ class KeystoreAeadProvider(private val context: Context) : AeadProvider {
         }
     }
     private fun createAead(context: Context): Aead {
+        AeadConfig.register()
         val manager = AndroidKeysetManager.Builder()
-            .withSharedPref(context, KEYSET_PREF_FILE_NAME, "threedphotos_secure_keyset_prefs")
+            .withSharedPref(context, KEYSET_NAME, KEYSET_PREF_FILE_NAME)
             .withMasterKeyUri(MASTER_KEY_URI)
+            .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
             .build()
         if (!manager.isUsingKeystore) throw KeyStoreException("Not using keystore")
         val handle = manager.keysetHandle

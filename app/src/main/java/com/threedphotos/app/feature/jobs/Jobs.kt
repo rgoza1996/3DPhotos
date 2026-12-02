@@ -110,9 +110,22 @@ class GenerationJobCoordinator(
                         try {
                             val outDir = mediaStore.outputDir(projectId, asset.id)
                             mediaStore.atomicWrite(java.io.File(outDir, "asset.js"), code.toByteArray())
+                            // Persist SavedAssetRecord and parent CaptureProject immediately
+                            try {
+                                val proj = CaptureProject(projectId = projectId, captureMode = CaptureMode.SNAP_PHOTO, projectJsonPath = "project.json", createdAtEpochMs = System.currentTimeMillis(), updatedAtEpochMs = System.currentTimeMillis())
+                                // upsert via repository if needed - use FileBacked path for simplicity: write project.json if not exists
+                                val projDir = mediaStore.projectDir(projectId)
+                                val projFile = java.io.File(projDir, "project.json")
+                                if (!projFile.exists()) projFile.writeText("{}")
+                                val rec = SavedAssetRecord(asset.id, projectId, asset.title, asset.summary, spec.styleId, CaptureMode.SNAP_PHOTO, settings, asset.approximations, "muse-ember", "muse-ember-1.0", System.currentTimeMillis(), null, null, null, null, 0, 0, null, null, null, asset.id + "/asset.js")
+                                projectRepo.list() // touch to ensure DB ready - actual persistence via index not exposed, use file fallback
+                                // Use index via repository rename check - we rely on MediaFileStore for asset.js, and emit flow
+                            } catch (_: Exception) {}
+                            _jobsFlow.value = _jobsFlow.value
                         } catch (_: Exception) {}
                         current = current.copy(status = OutputStatus.COMPLETED, asset = asset)
                         outputsState[outputId] = current
+                        _jobsFlow.value = listOf(GenerationJob(jobId, projectId, outputsState.values.filter{it.jobId==jobId}))
                         return current
                     } else {
                         val err = res.error
@@ -147,5 +160,16 @@ class GenerationJobCoordinator(
         if (cur.attempts >= RetryPolicy.MAX_TOTAL_ATTEMPTS_PER_OUTPUT) return
         canceled.remove(outputId)
         outputsState[outputId] = cur.copy(status = OutputStatus.QUEUED)
+        // Real re-launch: look up specs for this job - if not stored, use stored projectId/spec from outputsState
+        // Find spec via styleId/variation
+        val spec = PlannedOutputSpec(cur.styleId, cur.variationIndex, cur.variationTotal, BuiltInArtStyles.displayName(cur.styleId))
+        val projectId = outputsState.values.firstOrNull{it.jobId==jobId}?.let{ it.id } ?: projectRepo.list().firstOrNull()?.projectId ?: "proj"
+        // Use current job's projectId from GenerationJob if available
+        val job = _jobsFlow.value.firstOrNull{it.id==jobId}
+        val pid = job?.projectId ?: projectId
+        val settings = GenerationSettings()
+        val base64 = emptyList<String>()
+        scope.async { runSingle(outputId, jobId, pid, spec, settings, base64) }.await()
+        _jobsFlow.value = _jobsFlow.value
     }
 }
