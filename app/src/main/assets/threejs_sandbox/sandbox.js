@@ -14,22 +14,51 @@ function bridgeSend(msg){
   } catch(_){}
   try { window.parent.postMessage(JSON.stringify(msg), '*'); } catch(_){}
 }
-const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:false, preserveDrawingBuffer:true});
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.15;
+renderer.outputColorSpace=THREE.SRGBColorSpace;
+renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));
 renderer.setSize(innerWidth, innerHeight);
 document.getElementById('app').appendChild(renderer.domElement);
 const scene = new THREE.Scene();
-scene.background = new THREE.Color('#181C24');
+scene.background = new THREE.Color('#222836');
 const camera = new THREE.PerspectiveCamera(45, innerWidth/innerHeight, 0.1, 100);
 camera.position.set(2,2,3);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping=true; controls.dampingFactor=0.08; controls.minDistance=0.4; controls.maxDistance=12.0; controls.maxPolarAngle=0.92*Math.PI;
 const assetContainer = new THREE.Group(); scene.add(assetContainer);
+let assetCenter = new THREE.Vector3(0, 0.8, 0);
+let frameDist = 3;
 const lightingRig = new THREE.Group();
-const hemi = new THREE.HemisphereLight(0xffffff,0x444444,0.9);
-const dir = new THREE.DirectionalLight(0xffffff,1.2);
-dir.position.set(3,5,2);
-lightingRig.add(hemi,dir); scene.add(lightingRig);
+const hemi = new THREE.HemisphereLight(0xdbeafe,0x334155,1.0);
+const keyLight = new THREE.DirectionalLight(0xfff7ed,1.8);
+keyLight.position.set(4,6,4);
+const fillLight = new THREE.DirectionalLight(0xbfdbfe,1.0);
+fillLight.position.set(-4,3,2);
+const rimLight = new THREE.DirectionalLight(0xe0f2fe,1.4);
+rimLight.position.set(0,4,-5);
+lightingRig.add(hemi,keyLight,fillLight,rimLight); scene.add(lightingRig);
 const gridHelper = new THREE.GridHelper(4, 8, 0x444444, 0x222222); scene.add(gridHelper);
+function frameAsset(box){
+  const center = box.getCenter(new THREE.Vector3());
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  const r = sphere.radius || 0;
+  result_position_adjust: {
+    // place asset so bottom rests near y=0
+    // result is already added to assetContainer; shift via assetContainer position
+    // We shift the container's children collectively by adjusting container position
+    // Simpler: move assetContainer position so that box.min.y becomes 0
+    // Note: box was computed after adding to container, so container offset is 0.
+    // Apply offset to assetContainer.
+    assetContainer.position.y -= box.min.y;
+  }
+  assetContainer.updateMatrixWorld(true);
+  const newBox = new THREE.Box3().setFromObject(assetContainer);
+  const newCenter = newBox.getCenter(new THREE.Vector3());
+  assetCenter = newCenter;
+  frameDist = Math.max(r*2.6, 1.2);
+}
 function send(msg){ if(capturedBridge && capturedBridge.postMessage) capturedBridge.postMessage(JSON.stringify(msg)); }
 function disposeTree(root){
   root.traverse(o=>{
@@ -67,16 +96,19 @@ function loadAsset(code, requestSeq){
     const size=box.getSize(new THREE.Vector3());
     const execMs=Math.round(performance.now()-start);
     if(execMs > 3000){ disposeTree(assetContainer); assetContainer.clear(); send({type:'sandboxError', requestSeq, code:'EXECUTION_TIMEOUT', message:'timeout'}); return; }
+    frameAsset(box);
     send({type:'assetLoaded', requestSeq, stats:{meshCount, triangleCount: Math.round(triCount), boundingSize:[size.x,size.y,size.z]}, executionMs: execMs});
   }catch(e){ send({type:'sandboxError', requestSeq, code:'RUNTIME_EXCEPTION', message:String(e).slice(0,300)}); }
 }
 function setCameraView(preset){
-  const d=3;
-  if(preset==='front') camera.position.set(0,1.5,d);
-  else if(preset==='back') camera.position.set(0,1.5,-d);
-  else if(preset==='top') camera.position.set(0,4,0.001);
-  else if(preset==='side') camera.position.set(d,1.5,0);
-  camera.lookAt(0,0.8,0); controls.update();
+  const c = assetCenter;
+  if(preset==='front') camera.position.set(c.x, c.y, c.z+frameDist);
+  else if(preset==='back') camera.position.set(c.x, c.y, c.z-frameDist);
+  else if(preset==='side') camera.position.set(c.x+frameDist, c.y, c.z);
+  else if(preset==='top') camera.position.set(c.x, c.y+frameDist, c.z+0.001);
+  else if(preset==='three_quarter') camera.position.set(c.x+frameDist*0.707, c.y+frameDist*0.5, c.z+frameDist*0.707);
+  else if(preset==='reset') camera.position.set(c.x+frameDist*0.707, c.y+frameDist*0.5, c.z+frameDist*0.707);
+  camera.lookAt(assetCenter); controls.target.copy(assetCenter); controls.update();
 }
 async function exportGlb(exportId, requestSeq){
   try{
@@ -96,13 +128,79 @@ async function exportGlb(exportId, requestSeq){
     send({type:'exportComplete', exportId, byteLength:bytes.length, totalChunks:total});
   }catch(e){ send({type:'exportError', exportId, code:'EXPORT_FAILED', message:String(e).slice(0,300)}); }
 }
+function captureSnapshots(requestSeq, angles, size){
+  const savedPos = camera.position.clone();
+  const savedTarget = controls.target.clone();
+  const savedAspect = camera.aspect;
+  const savedSize = new THREE.Vector2();
+  renderer.getSize(savedSize);
+  const snapSize = size || 384;
+  try {
+    const src = renderer.domElement;
+    if (src.width < snapSize || src.height < snapSize) {
+      renderer.setSize(768, 768, false);
+      camera.aspect = 1;
+      camera.updateProjectionMatrix();
+    }
+    let offCanvas = document.getElementById('snapshotOffscreen');
+    if(!offCanvas || offCanvas.tagName !== 'CANVAS'){
+      offCanvas = document.createElement('canvas');
+      offCanvas.width = snapSize;
+      offCanvas.height = snapSize;
+      offCanvas.id = 'snapshotOffscreen';
+      offCanvas.style.display = 'none';
+      document.getElementById('app').appendChild(offCanvas);
+    } else {
+      offCanvas.width = snapSize;
+      offCanvas.height = snapSize;
+    }
+    const ctx = offCanvas.getContext('2d');
+    const list = (angles && angles.length) ? angles : ["front","three_quarter","side","top"];
+    const snapshots = [];
+    for(const angle of list){
+      setCameraView(angle);
+      controls.update();
+      renderer.render(scene,camera);
+      const sw = src.width;
+      const sh = src.height;
+      if (sw < 10 || sh < 10) throw new Error('snapshot source canvas too small: ' + sw + 'x' + sh);
+      const side = Math.min(sw, sh);
+      const sx = (sw - side)/2;
+      const sy = (sh - side)/2;
+      let base64 = '';
+      try {
+        ctx.drawImage(src, sx, sy, side, side, 0, 0, snapSize, snapSize);
+        const dataUrl = offCanvas.toDataURL('image/jpeg', 0.82);
+        base64 = dataUrl.split(',')[1] || '';
+        if (!base64) throw new Error('empty 2d snapshot');
+      } catch (e2) {
+        const dataUrl = src.toDataURL('image/jpeg', 0.82);
+        base64 = dataUrl.split(',')[1] || '';
+        if (!base64) throw e2;
+      }
+      snapshots.push({angle, base64Jpeg: base64});
+    }
+    send({type:'snapshotsReady', requestSeq, snapshots});
+  } catch(e) {
+    send({type:'sandboxError', requestSeq, code:'CAPTURE_FAILED', message:String(e).slice(0,300)});
+  } finally {
+    camera.position.copy(savedPos);
+    controls.target.copy(savedTarget);
+    camera.aspect = savedAspect;
+    camera.updateProjectionMatrix();
+    renderer.setSize(savedSize.x, savedSize.y, true);
+    controls.update();
+    renderer.render(scene,camera);
+  }
+}
 function handleMessage(msg){
   if(!msg || typeof msg.type !== 'string') return;
   if(msg.type==='loadAsset') loadAsset(msg.code, msg.requestSeq);
-  else if(msg.type==='resetCamera'){ camera.position.set(2,2,3); controls.update(); }
+  else if(msg.type==='resetCamera'){ setCameraView('three_quarter'); }
   else if(msg.type==='setCameraView') setCameraView(msg.preset);
   else if(msg.type==='setBackground'){ scene.background=new THREE.Color(msg.backgroundHex); }
   else if(msg.type==='exportGlb') exportGlb(msg.exportId, msg.requestSeq);
+  else if(msg.type==='captureSnapshots') captureSnapshots(msg.requestSeq, msg.angles, msg.size);
 }
 // Dual listener: WebViewCompat.addWebMessageListener via bridge.onmessage AND window message for local verification
 try {

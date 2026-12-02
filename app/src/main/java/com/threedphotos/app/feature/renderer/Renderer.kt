@@ -16,12 +16,40 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import android.os.Handler
+import android.os.Looper
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 @Serializable
 data class BridgeStats(val meshCount: Int = 0, val triangleCount: Int = 0, val boundingSize: List<Float> = emptyList())
+
+@Serializable
+data class RenderSnapshot(val angle: String, val base64Jpeg: String)
+
+@Serializable
+data class SnapshotItem(val angle: String, val base64Jpeg: String)
+
+sealed interface SandboxInspectResult {
+    data class Success(val stats: BridgeStats, val snapshots: List<RenderSnapshot>) : SandboxInspectResult
+    data class Failure(val code: String, val message: String) : SandboxInspectResult
+}
 
 @Serializable
 data class SandboxBridgeMessage(
@@ -39,8 +67,15 @@ data class SandboxBridgeMessage(
     val protocolVersion: String? = null,
     val threeVersion: String? = null,
     val message: String? = null,
-    val stats: BridgeStats? = null
+    val stats: BridgeStats? = null,
+    val snapshots: List<SnapshotItem>? = null,
+    val executionMs: Long? = null
 )
+
+interface SandboxBridge {
+    suspend fun loadAndInspect(code: String, timeoutMs: Long = 12_000L): SandboxInspectResult
+    suspend fun verifyGlbExport(timeoutMs: Long = 15_000L): Result<ByteArray>
+}
 
 object SandboxUrlPolicy {
     private val ALLOWED_HOST = "appassets.androidplatform.net"
@@ -110,6 +145,213 @@ class GlbExportController {
     }
 }
 
+class WebViewSandboxBridge : SandboxBridge {
+    private val readyState = CompletableDeferred<Unit>()
+    @Volatile private var proxy: JavaScriptReplyProxy? = null
+    private val mutex = Mutex()
+    private val seqGen = AtomicLong(1L)
+    private val glbController = GlbExportController()
+    private val json = Json { ignoreUnknownKeys = true }
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    // inspect pending state (guarded by mutex; deferreds completed from handleMessage)
+    private var pendingAssetSeq: Long? = null
+    private var pendingAssetDeferred: CompletableDeferred<SandboxInspectResult>? = null
+    private var pendingSnapshotSeq: Long? = null
+    private var pendingSnapshotDeferred: CompletableDeferred<List<RenderSnapshot>>? = null
+
+    // export pending state
+    private var pendingExportId: String? = null
+    private val exportChunks = mutableMapOf<Int, String>()
+    private var exportTotal: Int? = null
+    private var pendingExportDeferred: CompletableDeferred<ByteArray>? = null
+    private var pendingExportExpectedLength: Int? = null
+
+    fun handleMessage(data: String, replyProxy: JavaScriptReplyProxy) {
+        val msg = try { json.decodeFromString<SandboxBridgeMessage>(data) } catch (_: Exception) { return }
+        when (msg.type) {
+            "sandboxReady" -> {
+                proxy = replyProxy
+                if (!readyState.isCompleted) readyState.complete(Unit)
+            }
+            "assetLoaded" -> {
+                val seq = msg.requestSeq
+                val deferred = pendingAssetDeferred
+                if (seq != null && deferred != null && seq == pendingAssetSeq && !deferred.isCompleted) {
+                    val stats = msg.stats ?: BridgeStats()
+                    deferred.complete(SandboxInspectResult.Success(stats, emptyList()))
+                }
+            }
+            "sandboxError" -> {
+                val seq = msg.requestSeq
+                val deferred = pendingAssetDeferred
+                if (seq != null && deferred != null && seq == pendingAssetSeq && !deferred.isCompleted) {
+                    deferred.complete(SandboxInspectResult.Failure(msg.code ?: "SANDBOX_ERROR", msg.message ?: "sandbox error"))
+                }
+            }
+            "snapshotsReady" -> {
+                val seq = msg.requestSeq
+                val deferred = pendingSnapshotDeferred
+                if (seq != null && deferred != null && seq == pendingSnapshotSeq && !deferred.isCompleted) {
+                    val list = (msg.snapshots ?: emptyList()).map { RenderSnapshot(it.angle, it.base64Jpeg) }
+                    deferred.complete(list)
+                }
+            }
+            "exportChunk" -> {
+                if (msg.exportId != null && msg.exportId == pendingExportId && pendingExportDeferred != null) {
+                    val idx = msg.index ?: return
+                    exportChunks[idx] = msg.base64Slice ?: ""
+                    exportTotal = msg.totalChunks
+                }
+            }
+            "exportComplete" -> {
+                if (msg.exportId != null && msg.exportId == pendingExportId) {
+                    val deferred = pendingExportDeferred
+                    if (deferred != null && !deferred.isCompleted) {
+                        val total = msg.totalChunks ?: exportChunks.size
+                        val ordered = (0 until total).map { exportChunks[it] ?: "" }
+                        val expected = msg.byteLength
+                        if (ordered.all { it.isNotEmpty() }) {
+                            try {
+                                val bytes = glbController.assembleChunks(ordered)
+                                if (expected != null && bytes.size != expected) {
+                                    deferred.completeExceptionally(IllegalStateException("GLB byteLength mismatch"))
+                                } else if (!glbController.validateGlb(bytes)) {
+                                    deferred.completeExceptionally(IllegalStateException("GLB validation failed"))
+                                } else {
+                                    pendingExportExpectedLength = expected
+                                    deferred.complete(bytes)
+                                }
+                            } catch (e: Exception) {
+                                if (!deferred.isCompleted) deferred.completeExceptionally(e)
+                            }
+                        } else {
+                            deferred.completeExceptionally(IllegalStateException("Missing chunks"))
+                        }
+                    }
+                }
+            }
+            "exportError" -> {
+                if (msg.exportId != null && msg.exportId == pendingExportId) {
+                    val deferred = pendingExportDeferred
+                    if (deferred != null && !deferred.isCompleted) {
+                        deferred.completeExceptionally(IllegalStateException(msg.message ?: "export failed"))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun postMessage(payload: JsonObject) {
+        val text = payload.toString()
+        val p = proxy ?: return
+        mainHandler.post { try { p.postMessage(text) } catch (_: Exception) {} }
+    }
+
+    override suspend fun loadAndInspect(code: String, timeoutMs: Long): SandboxInspectResult {
+        currentCoroutineContext().ensureActive()
+        val readyTimeout = minOf(timeoutMs, 5000L)
+        val readyOk = withTimeoutOrNull(readyTimeout) { readyState.await(); true }
+        if (readyOk == null || proxy == null || !readyState.isCompleted) {
+            return SandboxInspectResult.Failure("SANDBOX_NOT_READY", "sandbox not ready")
+        }
+        return mutex.withLock {
+            currentCoroutineContext().ensureActive()
+            val n = seqGen.getAndIncrement()
+            val snapSeq = n + 1
+            seqGen.set(n + 2)
+            val deadlineMs = timeoutMs
+            // stage 1: loadAsset
+            val assetDeferred = CompletableDeferred<SandboxInspectResult>()
+            pendingAssetSeq = n
+            pendingAssetDeferred = assetDeferred
+            try {
+                postMessage(buildJsonObject { put("type", "loadAsset"); put("code", code); put("requestSeq", n) })
+                val assetResult = withTimeoutOrNull(deadlineMs) { assetDeferred.await() }
+                if (assetResult == null) {
+                    return SandboxInspectResult.Failure("TIMEOUT", "timeout waiting for assetLoaded requestSeq=$n")
+                }
+                if (assetResult is SandboxInspectResult.Failure) {
+                    return assetResult
+                }
+                val stats = (assetResult as SandboxInspectResult.Success).stats
+                currentCoroutineContext().ensureActive()
+                // stage 2: captureSnapshots
+                val snapDeferred = CompletableDeferred<List<RenderSnapshot>>()
+                pendingSnapshotSeq = snapSeq
+                pendingSnapshotDeferred = snapDeferred
+                try {
+                    postMessage(buildJsonObject {
+                        put("type", "captureSnapshots")
+                        put("requestSeq", snapSeq)
+                        put("size", 384)
+                        val arr = JsonArray(listOf("front", "three_quarter", "side", "top").map { kotlinx.serialization.json.JsonPrimitive(it) })
+                        put("angles", arr)
+                    })
+                    val snapshots = withTimeoutOrNull(deadlineMs) { snapDeferred.await() }
+                    if (snapshots == null) {
+                        return SandboxInspectResult.Failure("TIMEOUT", "timeout waiting for snapshotsReady requestSeq=$snapSeq")
+                    }
+                    return SandboxInspectResult.Success(stats, snapshots)
+                } finally {
+                    if (pendingSnapshotSeq == snapSeq) { pendingSnapshotSeq = null; pendingSnapshotDeferred = null }
+                }
+            } finally {
+                if (pendingAssetSeq == n) { pendingAssetSeq = null; pendingAssetDeferred = null }
+            }
+        }
+    }
+
+    override suspend fun verifyGlbExport(timeoutMs: Long): Result<ByteArray> {
+        currentCoroutineContext().ensureActive()
+        val readyTimeout = minOf(timeoutMs, 5000L)
+        val readyOk = withTimeoutOrNull(readyTimeout) { readyState.await(); true }
+        if (readyOk == null || proxy == null || !readyState.isCompleted) {
+            return Result.failure(IllegalStateException("SANDBOX_NOT_READY"))
+        }
+        return try {
+            mutex.withLock {
+                currentCoroutineContext().ensureActive()
+                val exportId = "export_" + seqGen.getAndIncrement() + "_" + System.currentTimeMillis()
+                val deferred = CompletableDeferred<ByteArray>()
+                pendingExportId = exportId
+                exportChunks.clear()
+                exportTotal = null
+                pendingExportDeferred = deferred
+                pendingExportExpectedLength = null
+                try {
+                    postMessage(buildJsonObject { put("type", "exportGlb"); put("exportId", exportId) })
+                    val bytes = withTimeoutOrNull(timeoutMs) { deferred.await() }
+                    if (bytes == null) {
+                        Result.failure(IllegalStateException("export timeout"))
+                    } else {
+                        // final validate (already done in handleMessage, re-check)
+                        if (!glbController.validateGlb(bytes)) {
+                            Result.failure(IllegalStateException("GLB validation failed"))
+                        } else if (pendingExportExpectedLength != null && bytes.size != pendingExportExpectedLength) {
+                            Result.failure(IllegalStateException("GLB byteLength mismatch"))
+                        } else {
+                            currentCoroutineContext().ensureActive()
+                            Result.success(bytes)
+                        }
+                    }
+                } finally {
+                    if (pendingExportId == exportId) {
+                        pendingExportId = null
+                        pendingExportDeferred = null
+                        exportChunks.clear()
+                        exportTotal = null
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+}
+
 class PreviewComparisonViewModel {
     var activeRequestSeq: Long = 0
     private var _outputs: List<GenerationOutput> = emptyList()
@@ -158,7 +400,8 @@ fun ThreeJsSandboxWebView(
     backgroundDark: Boolean = true,
     exportTrigger: String? = null,
     onGlbExported: (ByteArray)->Unit = {},
-    onExportError: (String)->Unit = {}
+    onExportError: (String)->Unit = {},
+    bridge: WebViewSandboxBridge? = null
 ) {
     var loaded by remember { mutableStateOf(false) }
     var errorBanner by remember { mutableStateOf<String?>(null) }
@@ -172,6 +415,9 @@ fun ThreeJsSandboxWebView(
     val json = remember { Json { ignoreUnknownKeys = true } }
     val glbController = remember { GlbExportController() }
     val onMessage: (String, JavaScriptReplyProxy) -> Unit = { data, proxy ->
+        if (bridge != null) {
+            try { bridge.handleMessage(data, proxy) } catch (_: Exception) {}
+        }
         val msg = try { json.decodeFromString<SandboxBridgeMessage>(data) } catch (_: Exception) { SandboxBridgeMessage() }
         when (msg.type) {
             "sandboxReady" -> {

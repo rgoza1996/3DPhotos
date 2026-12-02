@@ -310,14 +310,15 @@ class ProVideoViewModel(private val provider: AiProvider, private val context: C
     }
     fun budget(allClips: List<List<String>>): List<String> = budgetFramePathsAcrossClips(allClips, minOf(MAX_COMBINED_FRAME_BUDGET, provider.capabilities.maxImageCount))
     fun selectTargetMissingView(view: MissingViewRequest) { _state.value = _state.value.copy(targetMissingView = view) }
-    fun currentBudgetedBase64(): String? {
+    fun currentBudgetedBase64List(): List<String> {
         val clips = _state.value.clips
-        if (clips.isEmpty()) return null
+        if (clips.isEmpty()) return emptyList()
         val allFrames = clips.map { try { extractor.extractFrames(it, DEFAULT_TARGET_FRAME_COUNT).map { f -> f.absolutePath } } catch (_: Exception) { emptyList() } }
         val picks = budget(allFrames)
-        if (picks.isEmpty()) return null
-        return File(picks.first()).takeIf { it.exists() }?.let { java.util.Base64.getEncoder().encodeToString(it.readBytes()) }
+        if (picks.isEmpty()) return emptyList()
+        return picks.mapNotNull { File(it).takeIf { it.exists() }?.let { p -> java.util.Base64.getEncoder().encodeToString(p.readBytes()) } }
     }
+    fun currentBudgetedBase64(): String? = currentBudgetedBase64List().firstOrNull()
     fun analyzeClips() {
         val clips = _state.value.clips.toList()
         if (clips.isEmpty()) return
@@ -359,7 +360,7 @@ fun MissingViewsReviewCard(views: List<MissingViewRequest>, onCapture: (MissingV
     }
 }
 @Composable
-fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.jobs.GenerationJobCoordinator? = null, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}) {
+fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.jobs.GenerationJobCoordinator? = null, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}, onBuildAgent: (List<String>, String) -> Unit = { _, _ -> }) {
     var hasPermission by remember { mutableStateOf(false) }
     var flashEnabled by remember { mutableStateOf(false) }
     var showCostConfirm by remember { mutableStateOf(false) }
@@ -488,6 +489,22 @@ fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.j
                 }
             }
         }) { Text("Generate 3D") }
+        val snapB64 = vm.currentUploadBase64()
+        Button(
+            onClick = {
+                if (snapB64 == null) {
+                    needsPhoto = true
+                    return@Button
+                }
+                needsPhoto = false
+                onBuildAgent(listOf(snapB64), currentStyle.name)
+            },
+            enabled = snapB64 != null,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Build with Ember Agent") }
+        if (snapB64 == null) {
+            Text("Capture a photo first")
+        }
         if (showCostConfirm) {
             com.threedphotos.app.feature.jobs.BatchCostConfirmationDialog(plan = plan, isMultiClip = isMultiClip,
                 onConfirm = {
@@ -515,7 +532,7 @@ fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.j
     }
 }
 @Composable
-fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.feature.jobs.GenerationJobCoordinator? = null, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}) {
+fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.feature.jobs.GenerationJobCoordinator? = null, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}, onBuildAgent: (List<String>, String) -> Unit = { _, _ -> }) {
     var hasPermission by remember { mutableStateOf(false) }
     val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
     val ctx = androidx.compose.ui.platform.LocalContext.current
@@ -636,12 +653,24 @@ fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.f
         Text("Clips: " + state.clips.size)
         TextButton(onClick = {
             scope.launch {
-                val b64 = vm.currentBudgetedBase64()
+                val frames = vm.currentBudgetedBase64List()
                 val plan = com.threedphotos.app.feature.jobs.OutputPlan.SameStyleVariations(ArtStyleId.LOW_POLY, 1)
-                val frames = if (b64 != null) listOf(b64) else emptyList()
                 val job = jobCoordinator?.startBatch("pro", plan, GenerationSettings(), frames, true)
                 if (job != null) onPreview(job.id) else onGenerate()
             }
         }) { Text("Generate 3D") }
+        val hasVideoFrames = state.clips.isNotEmpty()
+        Button(
+            onClick = {
+                val frames = vm.currentBudgetedBase64List()
+                if (frames.isEmpty()) return@Button
+                onBuildAgent(frames, "LOW_POLY")
+            },
+            enabled = hasVideoFrames,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Build with Ember Agent") }
+        if (!hasVideoFrames) {
+            Text("Capture a clip first")
+        }
     }
 }

@@ -21,6 +21,10 @@ import com.threedphotos.app.feature.capture.ImagePrepHelper
 import com.threedphotos.app.feature.capture.VideoFrameExtractor
 import com.threedphotos.app.feature.renderer.PreviewComparisonViewModel
 import com.threedphotos.app.feature.renderer.GlbExportController
+import com.threedphotos.app.feature.renderer.WebViewSandboxBridge
+import com.threedphotos.app.feature.agent.AgentSessionController
+import com.threedphotos.app.feature.agent.AgentViewModel
+import com.threedphotos.app.core.provider.AiProvider
 import com.threedphotos.app.feature.jobs.GenerationJobCoordinator
 import com.threedphotos.app.core.model.GenerationOutput
 import kotlinx.coroutines.CoroutineScope
@@ -43,12 +47,17 @@ interface AppContainer {
     val projectRepository: ProjectRepository
     val glbExportController: GlbExportController
     val generationJobCoordinator: GenerationJobCoordinator
+    val agentBridge: WebViewSandboxBridge
+    var pendingAgentRefs: Map<String, Pair<List<String>, String>>
+    fun stashAgentLaunch(sessionId: String, images: List<String>, styleLabel: String)
+    fun consumeAgentLaunch(sessionId: String): Pair<List<String>, String>?
     fun createSettingsViewModel(): SettingsViewModel
     fun createPreviewComparisonViewModel(initialOutputs: List<GenerationOutput> = emptyList()): PreviewComparisonViewModel
     fun createPresetsViewModel(): PresetsViewModel
     fun createAssetLibraryViewModel(): AssetLibraryViewModel
     fun createSnapViewModel(): SnapViewModel
     fun createProVideoViewModel(): ProVideoViewModel
+    fun createAgentViewModel(sessionId: String, referenceImagesBase64: List<String>, styleLabel: String = ""): AgentViewModel
 }
 class DefaultAppContainer(private val context: Context) : AppContainer {
     override val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -66,10 +75,31 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
     override val projectRepository = ProjectRepository(sqliteIndex, mediaFileStore)
     override val glbExportController = GlbExportController()
     override val generationJobCoordinator = GenerationJobCoordinator(emberProvider, mediaFileStore, projectRepository, appScope)
+    override val agentBridge = WebViewSandboxBridge()
+    override var pendingAgentRefs: Map<String, Pair<List<String>, String>> = emptyMap()
+    override fun stashAgentLaunch(sessionId: String, images: List<String>, styleLabel: String) {
+        pendingAgentRefs = pendingAgentRefs.toMutableMap().apply { put(sessionId, Pair(images, styleLabel)) }
+    }
+    override fun consumeAgentLaunch(sessionId: String): Pair<List<String>, String>? {
+        val data = pendingAgentRefs[sessionId] ?: return null
+        pendingAgentRefs = pendingAgentRefs.toMutableMap().apply { remove(sessionId) }
+        return data
+    }
     override fun createSettingsViewModel() = SettingsViewModel(secretStore, providerRegistry, usageTracker)
     override fun createPreviewComparisonViewModel(initialOutputs: List<GenerationOutput>) = PreviewComparisonViewModel().apply { setOutputs(initialOutputs) }
     override fun createPresetsViewModel() = PresetsViewModel(presetRepository)
     override fun createAssetLibraryViewModel() = AssetLibraryViewModel(projectRepository)
     override fun createSnapViewModel() = SnapViewModel(emberProvider, context.applicationContext, ImagePrepHelper(context.applicationContext.filesDir))
     override fun createProVideoViewModel() = ProVideoViewModel(emberProvider, context.applicationContext, VideoFrameExtractor())
+    override fun createAgentViewModel(sessionId: String, referenceImagesBase64: List<String>, styleLabel: String): AgentViewModel {
+        val controller = AgentSessionController(
+            provider = providerRegistry.providerFor("muse-ember") as AiProvider,
+            bridge = agentBridge,
+            projectRepository = projectRepository,
+            mediaFileStore = mediaFileStore,
+            usageTracker = usageTracker,
+            scope = appScope
+        )
+        return AgentViewModel(controller)
+    }
 }

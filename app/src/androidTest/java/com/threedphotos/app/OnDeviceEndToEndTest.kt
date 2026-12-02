@@ -12,6 +12,7 @@ import com.threedphotos.app.core.storage.ProjectDatabaseHelper
 import com.threedphotos.app.core.storage.SqliteProjectIndex
 import com.threedphotos.app.feature.renderer.GlbExportController
 import com.threedphotos.app.feature.renderer.SandboxBridgeMessage
+import com.threedphotos.app.feature.renderer.SnapshotItem
 import com.threedphotos.app.feature.renderer.configureSandboxWebView
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -87,6 +88,78 @@ class OnDeviceEndToEndTest {
         val bytes = GlbExportController().assembleChunks(ordered)
         assertEquals(byteLengthRef.get(), bytes.size.toLong())
         assertTrue(GlbExportController().validateGlb(bytes))
+    }
+
+    @Test fun webViewCaptureSnapshotsReturnsFourValidJpegs() {
+        val json = Json { ignoreUnknownKeys = true }
+        val readyLatch = CountDownLatch(1)
+        val loadedLatch = CountDownLatch(1)
+        val snapshotsLatch = CountDownLatch(1)
+        val replyProxyRef = AtomicReference<androidx.webkit.JavaScriptReplyProxy?>()
+        val snapshotsRef = AtomicReference<List<SnapshotItem>?>(null)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val ctx = instrumentation.targetContext
+            val wv = WebView(ctx)
+            configureSandboxWebView(wv, onMessage = { data, proxy ->
+                val msg = try { json.decodeFromString<SandboxBridgeMessage>(data) } catch (_: Exception) { SandboxBridgeMessage() }
+                when (msg.type) {
+                    "sandboxReady" -> {
+                        replyProxyRef.set(proxy)
+                        readyLatch.countDown()
+                    }
+                    "assetLoaded" -> loadedLatch.countDown()
+                    "snapshotsReady" -> {
+                        snapshotsRef.set(msg.snapshots)
+                        snapshotsLatch.countDown()
+                    }
+                }
+            })
+            wv.loadUrl("https://appassets.androidplatform.net/assets/threejs_sandbox/index.html")
+        }
+        assertTrue("sandboxReady timed out", readyLatch.await(30, TimeUnit.SECONDS))
+        val proxy = replyProxyRef.get()!!
+        val code = "function createAsset(THREE){ const g = new THREE.Group(); const m1 = new THREE.Mesh(new THREE.BoxGeometry(1,1,1)); m1.position.set(-0.5, 1, 0); const m2 = new THREE.Mesh(new THREE.BoxGeometry(1,1,1)); m2.position.set(0.5, 1, 0); g.add(m1); g.add(m2); return g; }"
+        instrumentation.runOnMainSync {
+            proxy.postMessage(buildJsonObject { put("type", "loadAsset"); put("code", code); put("requestSeq", 9L) }.toString())
+        }
+        assertTrue("assetLoaded timed out", loadedLatch.await(30, TimeUnit.SECONDS))
+        instrumentation.runOnMainSync {
+            val angles = kotlinx.serialization.json.JsonArray(listOf("front", "three_quarter", "side", "top").map { kotlinx.serialization.json.JsonPrimitive(it) })
+            proxy.postMessage(buildJsonObject {
+                put("type", "captureSnapshots")
+                put("requestSeq", 10L)
+                put("size", 384)
+                put("angles", angles)
+            }.toString())
+        }
+        assertTrue("snapshotsReady timed out", snapshotsLatch.await(30, TimeUnit.SECONDS))
+        val snapshots = snapshotsRef.get()
+        assertTrue("snapshots must be non-null", snapshots != null)
+        snapshots!!
+        assertEquals(4, snapshots.size)
+        val expectedAngles = setOf("front", "three_quarter", "side", "top")
+        assertEquals(expectedAngles, snapshots.map { it.angle }.toSet())
+        snapshots.forEach { snapshot ->
+            val bytes = java.util.Base64.getDecoder().decode(snapshot.base64Jpeg)
+            assertTrue("jpeg bytes non-empty for angle ${snapshot.angle}", bytes.isNotEmpty())
+            instrumentation.runOnMainSync {
+                val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                assertTrue("bitmap null for angle ${snapshot.angle}", bitmap != null)
+                bitmap!!
+                assertTrue("width > 0 for ${snapshot.angle}", bitmap.width > 0)
+                assertTrue("height > 0 for ${snapshot.angle}", bitmap.height > 0)
+                val colors = mutableSetOf<Int>()
+                val stepX = maxOf(1, bitmap.width / 8)
+                val stepY = maxOf(1, bitmap.height / 8)
+                for (x in 0 until bitmap.width step stepX) {
+                    for (y in 0 until bitmap.height step stepY) {
+                        colors.add(bitmap.getPixel(x, y))
+                    }
+                }
+                assertTrue("non-uniform pixels for ${snapshot.angle}, distinct=${colors.size}", colors.size > 2)
+            }
+        }
     }
 
     @Test fun keystoreTinkAeadRoundTripTestSlot() {

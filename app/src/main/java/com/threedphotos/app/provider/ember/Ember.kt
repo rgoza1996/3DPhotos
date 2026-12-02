@@ -151,6 +151,31 @@ class MetaModelApiClient(
         }
         return null
     }
+    private fun extractToolCalls(obj: JsonObject): List<AgentToolCall> {
+        val choices = obj["choices"]?.jsonArray ?: return emptyList()
+        val first = choices.firstOrNull()?.jsonObject ?: return emptyList()
+        val message = first["message"]?.jsonObject ?: return emptyList()
+        val tcArray = message["tool_calls"]?.jsonArray ?: return emptyList()
+        val result = mutableListOf<AgentToolCall>()
+        for (el in tcArray) {
+            val tcObj = el as? JsonObject ?: continue
+            val id = (tcObj["id"] as? JsonPrimitive)?.contentOrNull ?: continue
+            val fnObj = tcObj["function"] as? JsonObject
+            val name = if (fnObj != null) {
+                (fnObj["name"] as? JsonPrimitive)?.contentOrNull ?: continue
+            } else {
+                (tcObj["name"] as? JsonPrimitive)?.contentOrNull ?: continue
+            }
+            val argsEl = if (fnObj != null) fnObj["arguments"] else tcObj["arguments"]
+            val argumentsJson = when (argsEl) {
+                is JsonPrimitive -> argsEl.contentOrNull ?: "{}"
+                null, is JsonNull -> "{}"
+                else -> argsEl.toString()
+            }
+            result.add(AgentToolCall(id, name, argumentsJson))
+        }
+        return result
+    }
     suspend fun postChat(apiKey: String, payload: JsonObject): Result<JsonObject> = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) return@withContext Result.failure(ProviderError.MissingCredentials())
         val isLoopback = baseUrl.contains("localhost") || baseUrl.contains("127.0.0.1") || baseUrl.contains("::1")
@@ -181,7 +206,8 @@ class MetaModelApiClient(
             val usage = parseUsage(decoded)
             try { onDecodedResponse?.invoke(usage) } catch (_: Exception) {}
             val content = extractContent(decoded)
-            if (content == null) {
+            val toolCalls = extractToolCalls(decoded)
+            if (content == null && toolCalls.isEmpty()) {
                 val finish = (decoded["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
                 return@withContext Result.failure(ProviderError.InvalidResponseFormat(finish))
             }
@@ -333,6 +359,134 @@ class MetaEmberProvider(
             usage = usage,
             provider = ProviderProvenance(PROVIDER_ID, MODEL_ID, DISPLAY_NAME)
         )
+    }
+
+    override suspend fun chatWithTools(messages: List<AgentChatTurn>, tools: List<AgentToolDefinition>, reasoningEffort: String, maxTokens: Int): ProviderResult<AgentChatResponse> {
+        val k = try { key() } catch (e: ProviderError) { return ProviderResult(error = e) }
+        if (k.isBlank()) return ProviderResult(error = ProviderError.MissingCredentials())
+        val payload = buildJsonObject {
+            put("model", MetaEmberConstants.MODEL_ID)
+            put("stream", false)
+            put("reasoning_effort", reasoningEffort)
+            put("max_tokens", maxTokens)
+            put("tool_choice", "auto")
+            putJsonArray("tools") {
+                for (tool in tools) {
+                    add(buildJsonObject {
+                        put("type", "function")
+                        put("function", buildJsonObject {
+                            put("name", tool.name)
+                            put("description", tool.description)
+                            val paramsEl = try { json.parseToJsonElement(tool.parametersSchemaJson) } catch (_: Exception) { buildJsonObject { put("type", "object") } }
+                            put("parameters", paramsEl)
+                        })
+                    })
+                }
+            }
+            putJsonArray("messages") {
+                for (turn in messages) {
+                    add(toOpenAiMessage(turn))
+                }
+            }
+        }
+        val res = effectiveClient.postChat(k, payload)
+        if (res.isFailure) {
+            val err = res.exceptionOrNull() as? ProviderError ?: ProviderError.InvalidResponseFormat("postChat: ${res.exceptionOrNull()?.message?.take(120)}")
+            return ProviderResult(error = err)
+        }
+        val obj = res.getOrThrow()
+        val usage = parseUsage(obj)
+        val assistantText = extractContent(obj)
+        val toolCalls = extractToolCalls(obj)
+        val finishReason = (obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("finish_reason") as? JsonPrimitive)?.contentOrNull
+        val provenance = ProviderProvenance(PROVIDER_ID, MODEL_ID, DISPLAY_NAME)
+        val response = AgentChatResponse(
+            assistantText = assistantText,
+            toolCalls = toolCalls,
+            finishReason = finishReason,
+            usage = usage,
+            provenance = provenance
+        )
+        return ProviderResult(value = response, usage = usage, provider = provenance)
+    }
+
+    private fun toOpenAiMessage(turn: AgentChatTurn): JsonObject {
+        return when (turn.role) {
+            "system" -> buildJsonObject {
+                put("role", "system")
+                put("content", turn.text ?: "")
+            }
+            "assistant" -> buildJsonObject {
+                put("role", "assistant")
+                if (turn.text != null || turn.toolCalls.isEmpty()) {
+                    put("content", turn.text ?: "")
+                }
+                if (turn.toolCalls.isNotEmpty()) {
+                    putJsonArray("tool_calls") {
+                        for (tc in turn.toolCalls) {
+                            add(buildJsonObject {
+                                put("id", tc.id)
+                                put("type", "function")
+                                put("function", buildJsonObject {
+                                    put("name", tc.name)
+                                    val argsEl = try { json.parseToJsonElement(tc.argumentsJson) } catch (_: Exception) { buildJsonObject {} }
+                                    put("arguments", argsEl)
+                                })
+                            })
+                        }
+                    }
+                }
+            }
+            "tool" -> buildJsonObject {
+                put("role", "tool")
+                put("tool_call_id", turn.toolCallId ?: "")
+                put("content", turn.toolResult ?: "")
+            }
+            else -> buildJsonObject {
+                put("role", turn.role)
+                if (turn.imagesBase64.isNotEmpty()) {
+                    putJsonArray("content") {
+                        if (turn.text != null) {
+                            add(buildJsonObject { put("type", "text"); put("text", turn.text) })
+                        }
+                        for (b64 in turn.imagesBase64) {
+                            add(buildJsonObject {
+                                put("type", "image_url")
+                                put("image_url", buildJsonObject { put("url", "data:image/jpeg;base64," + b64) })
+                            })
+                        }
+                    }
+                } else {
+                    put("content", turn.text ?: "")
+                }
+            }
+        }
+    }
+
+    private fun extractToolCalls(obj: JsonObject): List<AgentToolCall> {
+        val choices = obj["choices"]?.jsonArray ?: return emptyList()
+        val first = choices.firstOrNull()?.jsonObject ?: return emptyList()
+        val message = first["message"]?.jsonObject ?: return emptyList()
+        val tcArray = message["tool_calls"]?.jsonArray ?: return emptyList()
+        val result = mutableListOf<AgentToolCall>()
+        for (el in tcArray) {
+            val tcObj = el as? JsonObject ?: continue
+            val id = (tcObj["id"] as? JsonPrimitive)?.contentOrNull ?: continue
+            val fnObj = tcObj["function"] as? JsonObject
+            val name = if (fnObj != null) {
+                (fnObj["name"] as? JsonPrimitive)?.contentOrNull ?: continue
+            } else {
+                (tcObj["name"] as? JsonPrimitive)?.contentOrNull ?: continue
+            }
+            val argsEl = if (fnObj != null) fnObj["arguments"] else tcObj["arguments"]
+            val argumentsJson = when (argsEl) {
+                is JsonPrimitive -> argsEl.contentOrNull ?: "{}"
+                null, is JsonNull -> "{}"
+                else -> argsEl.toString()
+            }
+            result.add(AgentToolCall(id, name, argumentsJson))
+        }
+        return result
     }
 
     private fun extractContent(obj: JsonObject): String? {

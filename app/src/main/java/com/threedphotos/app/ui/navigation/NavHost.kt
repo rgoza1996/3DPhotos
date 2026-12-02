@@ -40,6 +40,7 @@ sealed class AppDestination(val route: String, val label: String) {
     object Settings : AppDestination("settings", "Settings")
     object Preview : AppDestination("preview/{jobId}", "Preview")
     object AssetDetail : AppDestination("asset_detail/{assetId}", "Asset")
+    object AgentStudio : AppDestination("agent_studio/{sessionId}", "Agent Studio")
 }
 object AppDestinations {
     val TABS = listOf(AppDestination.Home, AppDestination.Snap, AppDestination.Pro, AppDestination.Assets, AppDestination.Presets, AppDestination.Settings)
@@ -86,11 +87,29 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
             composable(AppDestination.Home.route) { HomeScreen(onSnap = { nav.navigate(AppDestination.Snap.route) }, onPro = { nav.navigate(AppDestination.Pro.route) }) }
             composable(AppDestination.Snap.route) {
                 val vm = remember { container?.createSnapViewModel() }
-                if (vm != null) SnapScreen(vm, jobCoordinator = container?.generationJobCoordinator, onPreview = { nav.navigate("preview/" + it) }) else Text("Snap")
+                if (vm != null) SnapScreen(
+                    vm,
+                    jobCoordinator = container?.generationJobCoordinator,
+                    onPreview = { nav.navigate("preview/" + it) },
+                    onBuildAgent = { images, styleLabel ->
+                        val sessionId = java.util.UUID.randomUUID().toString()
+                        container?.stashAgentLaunch(sessionId, images, styleLabel)
+                        nav.navigate("agent_studio/" + sessionId)
+                    }
+                ) else Text("Snap")
             }
             composable(AppDestination.Pro.route) {
                 val vm = remember { container?.createProVideoViewModel() }
-                if (vm != null) ProVideoScreen(vm, jobCoordinator = container?.generationJobCoordinator, onPreview = { nav.navigate("preview/" + it) }) else Text("Pro")
+                if (vm != null) ProVideoScreen(
+                    vm,
+                    jobCoordinator = container?.generationJobCoordinator,
+                    onPreview = { nav.navigate("preview/" + it) },
+                    onBuildAgent = { images, styleLabel ->
+                        val sessionId = java.util.UUID.randomUUID().toString()
+                        container?.stashAgentLaunch(sessionId, images, styleLabel)
+                        nav.navigate("agent_studio/" + sessionId)
+                    }
+                ) else Text("Pro")
             }
             composable(AppDestination.Assets.route) {
                 val vm = remember { container?.createAssetLibraryViewModel() }
@@ -148,6 +167,17 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
                     )
                 } else {
                     Text("Asset not found: " + assetId)
+                }
+            }
+            composable(AppDestination.AgentStudio.route) { backStackEntry ->
+                val sessionId = backStackEntry.arguments?.getString("sessionId") ?: ""
+                val data = remember(sessionId) { container?.consumeAgentLaunch(sessionId) }
+                if (data != null && container != null) {
+                    val viewModel = remember(sessionId, data) { container.createAgentViewModel(sessionId, data.first, data.second) }
+                    androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.controller.start(sessionId, data.first, data.second, null) }
+                    com.threedphotos.app.feature.agent.AgentStudioScreen(viewModel, bridge = container.agentBridge, onBack = { nav.popBackStack() })
+                } else {
+                    Text("No agent launch data for session " + sessionId)
                 }
             }
         }

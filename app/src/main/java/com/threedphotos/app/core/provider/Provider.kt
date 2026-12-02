@@ -82,6 +82,32 @@ sealed class ProviderError(override val message: String, val isRetryable: Boolea
     class Canceled : ProviderError("Canceled", false)
 }
 
+@Serializable
+data class AgentToolDefinition(val name: String, val description: String, val parametersSchemaJson: String)
+
+@Serializable
+data class AgentToolCall(val id: String, val name: String, val argumentsJson: String)
+
+@Serializable
+data class AgentChatTurn(
+    val role: String,
+    val text: String? = null,
+    val imagesBase64: List<String> = emptyList(),
+    val toolCalls: List<AgentToolCall> = emptyList(),
+    val toolCallId: String? = null,
+    val toolName: String? = null,
+    val toolResult: String? = null
+)
+
+@Serializable
+data class AgentChatResponse(
+    val assistantText: String? = null,
+    val toolCalls: List<AgentToolCall> = emptyList(),
+    val finishReason: String? = null,
+    val usage: TokenUsage = TokenUsage(0, 0),
+    val provenance: ProviderProvenance? = null
+)
+
 data class ProviderResult<T>(
     val value: T? = null,
     val error: ProviderError? = null,
@@ -95,6 +121,7 @@ interface AiProvider {
     suspend fun validateConnection(): ProviderResult<Unit>
     suspend fun analyzeReference(request: AnalysisRequest): ProviderResult<AnalysisResult>
     suspend fun generateAsset(request: AssetGenerationRequest): ProviderResult<AssetGenerationResult>
+    suspend fun chatWithTools(messages: List<AgentChatTurn>, tools: List<AgentToolDefinition>, reasoningEffort: String = "medium", maxTokens: Int = 32768): ProviderResult<AgentChatResponse> = ProviderResult(error = ProviderError.UnsupportedCapability())
 }
 
 object ProviderRequestValidator {
