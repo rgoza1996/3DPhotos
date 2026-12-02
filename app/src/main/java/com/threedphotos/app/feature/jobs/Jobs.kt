@@ -50,6 +50,7 @@ fun BatchCostConfirmationDialog(plan: OutputPlan, isMultiClip: Boolean, onConfir
 @Composable
 fun JobProgressBanner(status: OutputStatus, modifier: Modifier = Modifier) { Text("Status: " + status, modifier = modifier) }
 
+/** Legacy one-shot batch flow. Prefer Agent Studio (Build with Ember Agent) for new creation. Kept for Preview retry and JobsAndRenameTest compatibility. */
 class GenerationJobCoordinator(
     private val provider: AiProvider,
     private val mediaStore: MediaFileStore,

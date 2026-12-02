@@ -1,19 +1,25 @@
 package com.threedphotos.app.feature.agent
-
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -26,7 +32,7 @@ import java.io.File
 @Composable
 fun AgentStudioScreen(viewModel: AgentViewModel, bridge: WebViewSandboxBridge? = null, onBack: () -> Unit = {}) {
     val state by viewModel.state.collectAsState()
-    var cameraPreset by remember { mutableStateOf("front") }
+    var cameraPreset by remember { mutableStateOf("three_quarter") }
     var backgroundDark by remember { mutableStateOf(true) }
     var exportTrigger by remember { mutableStateOf<String?>(null) }
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -40,11 +46,13 @@ fun AgentStudioScreen(viewModel: AgentViewModel, bridge: WebViewSandboxBridge? =
         is AgentPhase.Idle -> "Idle"
     }
     Column(modifier = Modifier.fillMaxSize()) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
-            Text("Agent Studio", style = MaterialTheme.typography.titleMedium)
+            Text("Ember 3D Studio", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            AssistChip(onClick = {}, label = { Text("$" + String.format("%.4f", state.estimatedCostUsd)) })
+            TextButton(onClick = { backgroundDark = !backgroundDark }) { Icon(if (backgroundDark) Icons.Default.DarkMode else Icons.Default.LightMode, contentDescription = "Toggle theme") }
         }
-        Box(modifier = Modifier.weight(0.60f).fillMaxWidth()) {
+        Box(modifier = Modifier.weight(0.56f).fillMaxWidth()) {
             ThreeJsSandboxWebView(
                 code = state.currentCodeJs ?: "",
                 bridge = bridge,
@@ -66,31 +74,27 @@ fun AgentStudioScreen(viewModel: AgentViewModel, bridge: WebViewSandboxBridge? =
                             addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
                         context.startActivity(android.content.Intent.createChooser(intent, "Share GLB"))
-                    } catch (_: Exception) {
-                    }
+                    } catch (_: Exception) {}
                 }
             )
-            Row(modifier = Modifier.align(Alignment.TopStart).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(modifier = Modifier.align(Alignment.TopStart).padding(8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 listOf("3/4" to "three_quarter", "Front" to "front", "Side" to "side", "Top" to "top", "Reset" to "reset").forEach { (label, preset) ->
                     FilterChip(selected = cameraPreset == preset, onClick = { cameraPreset = preset }, label = { Text(label) })
                 }
             }
-            Row(modifier = Modifier.align(Alignment.TopEnd).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                FilterChip(selected = backgroundDark, onClick = { backgroundDark = true }, label = { Text("Dark") })
-                FilterChip(selected = !backgroundDark, onClick = { backgroundDark = false }, label = { Text("Light") })
-            }
-            Row(modifier = Modifier.align(Alignment.BottomStart).padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AssistChip(onClick = {}, label = { Text(phaseText + "  " + String.format("$%.4f", state.estimatedCostUsd)) })
+            Row(modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AssistChip(onClick = {}, label = { Text(phaseText) })
                 if (state.phase is AgentPhase.Running) {
-                    Button(onClick = { viewModel.controller.cancel() }) { Text("Stop") }
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    TextButton(onClick = { viewModel.controller.cancel() }) { Text("Stop") }
                 }
-                if (state.glbVerified || state.phase is AgentPhase.Completed) {
+                if (state.currentCodeJs != null) {
                     Button(onClick = { exportTrigger = "export_" + System.currentTimeMillis() }) { Text("Export GLB") }
                 }
             }
         }
-        Box(modifier = Modifier.weight(0.40f).fillMaxWidth()) {
-            Column {
+        Box(modifier = Modifier.weight(0.44f).fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxSize()) {
                 PrimaryTabRow(selectedTabIndex = selectedTab) {
                     listOf("Agent", "Trace", "Details").forEachIndexed { i, label ->
                         Tab(selected = selectedTab == i, onClick = { selectedTab = i }) { Text(label) }
@@ -111,6 +115,8 @@ private fun AgentChatTab(state: AgentSessionState, controller: AgentSessionContr
     var input by remember { mutableStateOf("") }
     var attachedBase64 by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.messages.size) { if (state.messages.isNotEmpty()) listState.animateScrollToItem(state.messages.size - 1) }
     val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.GetContent()
     ) { uri ->
@@ -120,61 +126,54 @@ private fun AgentChatTab(state: AgentSessionState, controller: AgentSessionContr
                     val bytes = stream.readBytes()
                     attachedBase64 = compressToBase64(bytes)
                 }
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
         }
     }
-    Column(modifier = Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            items(state.messages) { msg ->
-                val align = if (msg.role == "user") Alignment.End else Alignment.Start
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    Card(modifier = Modifier.widthIn(max = 300.dp)) {
-                        Column(modifier = Modifier.padding(8.dp)) {
-                            Text(if (msg.role == "user") "You" else "Agent", style = MaterialTheme.typography.labelSmall)
-                            Text(msg.text)
-                            if (msg.imagesBase64.isNotEmpty()) {
-                                Text("${msg.imagesBase64.size} image(s) attached", style = MaterialTheme.typography.labelSmall)
-                            }
+    val placeholder = when (state.phase) {
+        is AgentPhase.Running -> "Steer or queue a note while building..."
+        is AgentPhase.WaitingForUser -> "Reply to Ember..."
+        else -> "Ask about the model or request changes..."
+    }
+    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        LazyColumn(state = listState, modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(state.messages, key = { it.id }) { msg ->
+                val isUser = msg.role == "user"
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start) {
+                    Card(colors = if (isUser) CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer) else CardDefaults.elevatedCardColors(), modifier = Modifier.widthIn(max = 300.dp)) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(if (isUser) "You" else "Ember", style = MaterialTheme.typography.labelSmall)
+                            Text(msg.text, style = MaterialTheme.typography.bodySmall)
+                            if (msg.imagesBase64.isNotEmpty()) Text("${msg.imagesBase64.size} image(s) attached", style = MaterialTheme.typography.labelSmall)
+                            if (msg.isQueued) AssistChip(onClick = {}, label = { Text("Queued for next step") })
                         }
                     }
                 }
             }
             if (state.phase is AgentPhase.Running) {
                 item {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator()
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text((state.phase as AgentPhase.Running).statusLabel)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp))
+                        Text((state.phase as AgentPhase.Running).statusLabel, style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
         }
-        if (state.phase is AgentPhase.WaitingForUser || state.phase is AgentPhase.Completed) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = input, onValueChange = { input = it }, modifier = Modifier.weight(1f), label = { Text("Reply") })
-                IconButton(onClick = { galleryLauncher.launch("image/*") }) {
-                    Icon(Icons.Default.AttachFile, contentDescription = "Attach photo")
-                }
-                IconButton(
-                    onClick = {
-                        val images = attachedBase64?.let { listOf(it) } ?: emptyList()
-                        if (state.phase is AgentPhase.WaitingForUser) {
-                            controller.submitUserReply(input, images)
-                        } else {
-                            controller.sendFollowUpInstruction(input, images)
-                        }
-                        input = ""
-                        attachedBase64 = null
-                    },
-                    enabled = input.isNotBlank()
-                ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send") }
-                if (state.phase is AgentPhase.WaitingForUser) {
-                    TextButton(onClick = { controller.skipUserQuestion() }) { Text("Proceed as-is") }
-                }
-            }
-            if (attachedBase64 != null) Text("Photo attached for next reply", style = MaterialTheme.typography.labelSmall)
+        if (state.phase is AgentPhase.WaitingForUser) {
+            AssistChip(onClick = { controller.skipUserQuestion() }, label = { Text("Proceed as-is") })
         }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(value = input, onValueChange = { input = it }, modifier = Modifier.weight(1f), placeholder = { Text(placeholder) }, singleLine = true)
+            IconButton(onClick = { galleryLauncher.launch("image/*") }) { Icon(Icons.Default.AttachFile, contentDescription = "Attach photo") }
+            IconButton(
+                onClick = {
+                    val images = attachedBase64?.let { listOf(it) } ?: emptyList()
+                    if (input.isNotBlank()) controller.sendUserMessage(input, images)
+                    input = ""; attachedBase64 = null
+                },
+                enabled = input.isNotBlank()
+            ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send") }
+        }
+        if (attachedBase64 != null) Text("Photo attached for next reply", style = MaterialTheme.typography.labelSmall)
     }
 }
 
@@ -183,23 +182,24 @@ private fun AgentTraceTab(state: AgentSessionState) {
     LazyColumn(modifier = Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items(state.trace) { entry ->
             Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(8.dp)) {
-                    Text("Step ${entry.step} · ${entry.toolName}", style = MaterialTheme.typography.titleSmall)
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        AssistChip(onClick = {}, label = { Text("Step ${entry.step}") })
+                        Text(entry.toolName, style = MaterialTheme.typography.titleSmall)
+                    }
                     Text(entry.summary, style = MaterialTheme.typography.bodySmall)
                     if (entry.thumbnailBase64.isNotEmpty()) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            entry.thumbnailBase64.forEach { b64 ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            entry.thumbnailBase64.take(4).forEach { b64 ->
                                 val bitmap = remember(b64) { decodeBase64Bitmap(b64) }
                                 if (bitmap != null) {
-                                    Image(bitmap = bitmap.asImageBitmap(), contentDescription = null, modifier = Modifier.size(64.dp), contentScale = ContentScale.Crop)
+                                    Image(bitmap = bitmap.asImageBitmap(), contentDescription = null, modifier = Modifier.size(64.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
                                 }
                             }
                         }
                     }
-                    Text(
-                        "mesh=${state.currentStats?.meshCount ?: 0} tri=${state.currentStats?.triangleCount ?: 0} · tokens ${entry.promptTokens}+${entry.completionTokens} · USD ${String.format("$%.4f", entry.costUsd)}",
-                        style = MaterialTheme.typography.labelSmall
-                    )
+                    val statsLine = if (entry.meshCount != null && entry.triangleCount != null) "meshes=${entry.meshCount} tris=${entry.triangleCount} · " else ""
+                    Text(statsLine + "tokens ${entry.promptTokens}+${entry.completionTokens} · USD " + String.format("$%.4f", entry.costUsd), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (entry.error != null) Text("Error: ${entry.error}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                 }
             }
@@ -209,20 +209,22 @@ private fun AgentTraceTab(state: AgentSessionState) {
 
 @Composable
 private fun AgentDetailsTab(state: AgentSessionState) {
-    Column(modifier = Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(state.currentTitle.ifBlank { "Untitled asset" }, style = MaterialTheme.typography.titleMedium)
-        Text(state.currentSummary.ifBlank { "No summary yet" }, style = MaterialTheme.typography.bodyMedium)
-        if (state.currentApproximations.isNotEmpty()) {
-            Text("Approximations:", style = MaterialTheme.typography.titleSmall)
-            state.currentApproximations.forEach { Text("• $it") }
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(state.currentTitle.ifBlank { "Untitled asset" }, style = MaterialTheme.typography.titleMedium)
+                Text(state.currentSummary.ifBlank { "No summary yet" }, style = MaterialTheme.typography.bodySmall)
+                if (state.currentApproximations.isNotEmpty()) {
+                    Text("Approximations:", style = MaterialTheme.typography.titleSmall)
+                    state.currentApproximations.forEach { Text("• $it", style = MaterialTheme.typography.bodySmall) }
+                }
+                HorizontalDivider()
+                Text("Meta Muse Ember · muse-ember-1.0", style = MaterialTheme.typography.labelMedium)
+                Text("GLB verified=${state.glbVerified} bytes=${state.glbByteLength ?: "-"}", style = MaterialTheme.typography.labelSmall)
+                Text("tokens ${state.totalPromptTokens}+${state.totalCompletionTokens} · cost " + String.format("$%.4f", state.estimatedCostUsd), style = MaterialTheme.typography.labelSmall)
+                Text("This is an artistic approximation, not a biometric or engineering replica.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
-        HorizontalDivider()
-        Text("Meta Muse Ember · muse-ember-1.0", style = MaterialTheme.typography.labelMedium)
-        Text("This is an artistic approximation, not a biometric or engineering replica.", style = MaterialTheme.typography.bodySmall)
-        Text(
-            "tokens ${state.totalPromptTokens}+${state.totalCompletionTokens} · cost ${String.format("$%.4f", state.estimatedCostUsd)} · GLB verified=${state.glbVerified} bytes=${state.glbByteLength ?: "-"}",
-            style = MaterialTheme.typography.labelSmall
-        )
     }
 }
 
@@ -230,9 +232,7 @@ private fun decodeBase64Bitmap(b64: String): Bitmap? {
     return try {
         val bytes = java.util.Base64.getMimeDecoder().decode(b64)
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-    } catch (_: Exception) {
-        null
-    }
+    } catch (_: Exception) { null }
 }
 
 private fun compressToBase64(rawBytes: ByteArray): String? {
@@ -255,7 +255,5 @@ private fun compressToBase64(rawBytes: ByteArray): String? {
             }
         }
         null
-    } catch (_: Exception) {
-        null
-    }
+    } catch (_: Exception) { null }
 }

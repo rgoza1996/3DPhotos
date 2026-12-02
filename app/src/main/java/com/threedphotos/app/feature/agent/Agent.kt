@@ -34,14 +34,20 @@ data class AgentTraceEntry(
     val promptTokens: Int = 0,
     val completionTokens: Int = 0,
     val costUsd: Double = 0.0,
-    val error: String? = null
+    val error: String? = null,
+    val meshCount: Int? = null,
+    val triangleCount: Int? = null
 )
 
 data class AgentChatMessage(
     val role: String,
     val text: String,
-    val imagesBase64: List<String> = emptyList()
+    val imagesBase64: List<String> = emptyList(),
+    val id: String = UUID.randomUUID().toString(),
+    val isQueued: Boolean = false
 )
+
+data class QueuedSteering(val messageId: String, val text: String, val imagesBase64: List<String> = emptyList())
 
 sealed interface AgentPhase {
     data object Idle : AgentPhase
@@ -92,7 +98,7 @@ object AgentToolSchemas {
     )
     val tools: List<AgentToolDefinition> = listOf(renderAndInspect, askUser, verifyGlbExport, finalizeAsset)
 
-    const val SYSTEM_PROMPT = "You are a 3D modeling agent. Visually self-critique each draft against the reference images, then refine by calling render_and_inspect_3d with improved code. Call ask_user when the goal or reference is ambiguous. Output only tool calls; do not write prose outside tool arguments."
+    const val SYSTEM_PROMPT = "You are a collaborative 3D studio partner (Meta Muse Ember). During builds and edits: call render_and_inspect_3d to build and inspect the 4 rendered angles (front, three_quarter, side, top) against the reference photo(s); self-critique proportions, silhouette, colors and details; refine at least once with improved code when improvements are visible; incorporate any queued user steering notes (prefixed 'User steering note while building:') immediately on the next step; call verify_glb_export after inspection looks good, then finalize_asset. You MAY include concise 1-2 sentence conversational notes for the user alongside tool calls. After finalize_asset succeeds, emit a concise helpful summary (e.g. Saved '<title>' (<meshes> meshes, <tris> tris, GLB verified). Ask me anything about this model or tell me what you'd like to tweak!). When the user asks a question or discusses the result in follow-up chat without needing geometry edits, answer directly in concise conversational text with no forced tool calls. When the user requests visual or geometry changes, call render_and_inspect_3d to apply and visually verify the change, then verify_glb_export and finalize_asset. Call ask_user only when the goal or reference is genuinely ambiguous. All code must be a single createAsset(THREE) function with clean Three.js geometry (no fetch, no eval, no external URLs)."
 }
 
 class AgentSessionController(
@@ -112,19 +118,31 @@ class AgentSessionController(
     private val chatMessages = mutableListOf<AgentChatTurn>()
     private var finalized = false
     private var pendingQuestion: CompletableDeferred<AskReply>? = null
+    private var chosenStyle: ArtStyleId = ArtStyleId.LOW_POLY
+    private var chosenCaptureMode: CaptureMode = CaptureMode.SNAP_PHOTO
+    private val steeringLock = Any()
+    private val pendingSteeringQueue = mutableListOf<QueuedSteering>()
 
     private data class AskReply(val text: String, val imagesBase64: List<String>, val skipped: Boolean)
 
-    fun start(sessionId: String, referenceImagesBase64: List<String>, styleLabel: String, userGoal: String?) {
+    fun start(sessionId: String, referenceImagesBase64: List<String>, styleLabel: String, userGoal: String?, styleId: ArtStyleId = ArtStyleId.LOW_POLY, captureMode: CaptureMode = CaptureMode.SNAP_PHOTO, initialCode: String? = null, initialTitle: String = "", initialSummary: String = "", initialApproximations: List<String> = emptyList()) {
         if (runJob?.isActive == true) return
+        chosenStyle = styleId
+        chosenCaptureMode = captureMode
         projectId = UUID.randomUUID().toString()
         finalized = false
+        synchronized(steeringLock) { pendingSteeringQueue.clear() }
         chatMessages.clear()
         chatMessages.add(AgentChatTurn(role = "system", text = AgentToolSchemas.SYSTEM_PROMPT))
         val goalText = userGoal?.takeIf { it.isNotBlank() } ?: "Create a 3D model from the reference images."
         chatMessages.add(AgentChatTurn(role = "user", text = goalText + if (styleLabel.isNotBlank()) " Style: $styleLabel." else "", imagesBase64 = referenceImagesBase64))
+        val seeded = initialCode?.takeIf { it.isNotBlank() }
         _state.value = AgentSessionState(
             phase = AgentPhase.Running(0, maxSteps, "Starting"),
+            currentCodeJs = seeded,
+            currentTitle = if (seeded != null) initialTitle else "",
+            currentSummary = if (seeded != null) initialSummary else "",
+            currentApproximations = if (seeded != null) initialApproximations else emptyList(),
             messages = listOf(AgentChatMessage(role = "user", text = goalText, imagesBase64 = referenceImagesBase64))
         )
         runJob = scope.launch { runLoop(maxSteps) }
@@ -147,18 +165,47 @@ class AgentSessionController(
         deferred.complete(AskReply("", emptyList(), skipped = true))
     }
 
-    fun sendFollowUpInstruction(text: String, additionalImagesBase64: List<String> = emptyList()) {
+    fun sendUserMessage(text: String, additionalImagesBase64: List<String> = emptyList()) {
+        val phase = _state.value.phase
+        if (phase is AgentPhase.WaitingForUser) {
+            submitUserReply(text, additionalImagesBase64)
+            return
+        }
         if (runJob?.isActive == true) {
-            chatMessages.add(AgentChatTurn(role = "user", text = text, imagesBase64 = additionalImagesBase64))
-            _state.update { it.copy(messages = it.messages + AgentChatMessage(role = "user", text = text, imagesBase64 = additionalImagesBase64)) }
+            val id = UUID.randomUUID().toString()
+            synchronized(steeringLock) { pendingSteeringQueue.add(QueuedSteering(id, text, additionalImagesBase64)) }
+            _state.update { it.copy(messages = it.messages + AgentChatMessage(role = "user", text = text, imagesBase64 = additionalImagesBase64, id = id, isQueued = true)) }
             return
         }
         if (chatMessages.isEmpty()) {
             chatMessages.add(AgentChatTurn(role = "system", text = AgentToolSchemas.SYSTEM_PROMPT))
         }
         chatMessages.add(AgentChatTurn(role = "user", text = text, imagesBase64 = additionalImagesBase64))
-        _state.update { it.copy(phase = AgentPhase.Running(0, 4, "Refining"), messages = it.messages + AgentChatMessage(role = "user", text = text, imagesBase64 = additionalImagesBase64)) }
+        _state.update { it.copy(phase = AgentPhase.Running(0, 4, "Refining"), messages = it.messages + AgentChatMessage(role = "user", text = text, imagesBase64 = additionalImagesBase64), glbVerified = if (finalized) false else it.glbVerified) }
         runJob = scope.launch { runLoop(4) }
+    }
+
+    fun sendFollowUpInstruction(text: String, additionalImagesBase64: List<String> = emptyList()) {
+        sendUserMessage(text, additionalImagesBase64)
+    }
+
+    private fun drainSteeringQueue(): Boolean {
+        val drained: List<QueuedSteering>
+        synchronized(steeringLock) {
+            if (pendingSteeringQueue.isEmpty()) return false
+            drained = pendingSteeringQueue.toList()
+            pendingSteeringQueue.clear()
+        }
+        val ids = drained.map { it.messageId }.toSet()
+        _state.update { cur ->
+            val msgs = cur.messages.map { m -> if (m.id in ids) m.copy(isQueued = false) else m }
+            cur.copy(messages = msgs)
+        }
+        for (q in drained) {
+            val prefixed = "User steering note while building: " + q.text
+            chatMessages.add(AgentChatTurn(role = "user", text = prefixed, imagesBase64 = q.imagesBase64))
+        }
+        return true
     }
 
     private suspend fun runLoop(stepBudget: Int) {
@@ -198,10 +245,6 @@ class AgentSessionController(
                     estimatedCostUsd = MetaUsageCalculator.costUsd(totalPrompt, totalCompletion)
                 )
             }
-            try {
-                usageTracker?.record(promptDelta, completionDelta)
-            } catch (_: Exception) {
-            }
             chatMessages.add(AgentChatTurn(role = "assistant", text = answer.assistantText, toolCalls = answer.toolCalls))
             answer.assistantText?.takeIf { it.isNotBlank() }?.let { bubble ->
                 _state.update { it.copy(messages = it.messages + AgentChatMessage(role = "assistant", text = bubble)) }
@@ -215,6 +258,8 @@ class AgentSessionController(
                 val outcome = executeTool(toolCall, step, promptDelta, completionDelta)
                 if (outcome == ToolOutcome.STOP) return
             }
+            // Safe boundary draining: after all tool results + snapshot turns are appended
+            drainSteeringQueue()
         }
         if (!finalized && _state.value.currentCodeJs != null) {
             finalizeFromArgs(projectId, null, null, emptyList())
@@ -226,9 +271,9 @@ class AgentSessionController(
 
     private suspend fun executeTool(toolCall: AgentToolCall, step: Int, promptDelta: Int, completionDelta: Int): ToolOutcome {
         val cost = MetaUsageCalculator.costUsd(promptDelta, completionDelta)
-        fun trace(toolName: String, summary: String, thumbnails: List<String> = emptyList(), error: String? = null) {
+        fun trace(toolName: String, summary: String, thumbnails: List<String> = emptyList(), error: String? = null, meshCount: Int? = null, triangleCount: Int? = null) {
             _state.update {
-                it.copy(trace = it.trace + AgentTraceEntry(step = step, toolName = toolName, summary = summary.take(120), thumbnailBase64 = thumbnails, promptTokens = promptDelta, completionTokens = completionDelta, costUsd = cost, error = error))
+                it.copy(trace = it.trace + AgentTraceEntry(step = step, toolName = toolName, summary = summary.take(120), thumbnailBase64 = thumbnails, promptTokens = promptDelta, completionTokens = completionDelta, costUsd = cost, error = error, meshCount = meshCount, triangleCount = triangleCount))
             }
         }
         fun toolResult(name: String, resultJson: String) {
@@ -271,7 +316,7 @@ class AgentSessionController(
                                     putJsonArray("snapshotAngles") { inspected.snapshots.forEach { add(it.angle) } }
                                 }.toString()
                                 toolResult("render_and_inspect_3d", result)
-                                trace("render_and_inspect_3d", "render ok meshes=${inspected.stats.meshCount} tris=${inspected.stats.triangleCount}", thumbnails = snapshotImages)
+                                trace("render_and_inspect_3d", "render ok meshes=${inspected.stats.meshCount} tris=${inspected.stats.triangleCount}", thumbnails = snapshotImages, meshCount = inspected.stats.meshCount, triangleCount = inspected.stats.triangleCount)
                                 if (snapshotImages.isNotEmpty()) {
                                     chatMessages.add(AgentChatTurn(role = "user", text = "Inspection snapshots attached (front, three_quarter, side, top). Compare against the reference images and critique. If the draft looks good, call verify_glb_export then finalize_asset; otherwise call render_and_inspect_3d with refined code.", imagesBase64 = snapshotImages))
                                 }
@@ -317,7 +362,14 @@ class AgentSessionController(
                 ToolOutcome.CONTINUE
             }
             "finalize_asset" -> {
-                if (_state.value.currentCodeJs == null) {
+                // Drain steering right before finalize stops the loop; if queued, keep running
+                val hasQueued = synchronized(steeringLock) { pendingSteeringQueue.isNotEmpty() }
+                if (hasQueued) {
+                    drainSteeringQueue()
+                    toolResult("finalize_asset", buildJsonObject { put("ok", false); put("error", "Steering queued; continuing to apply user steering before finalize") }.toString())
+                    trace("finalize_asset", "deferred: steering queued, continuing loop")
+                    ToolOutcome.CONTINUE
+                } else if (_state.value.currentCodeJs == null) {
                     toolResult("finalize_asset", buildJsonObject { put("ok", false); put("error", "Must render_and_inspect_3d first") }.toString())
                     trace("finalize_asset", "rejected: no rendered draft", error = "Must render_and_inspect_3d first")
                     ToolOutcome.CONTINUE
@@ -328,9 +380,15 @@ class AgentSessionController(
                     val result = finalizeFromArgs(projectId, title, summary, approximations)
                     toolResult("finalize_asset", result)
                     val ok = result.contains("\"ok\":true")
-                    trace("finalize_asset", if (ok) "finalized" else "finalize failed", error = if (ok) null else result)
+                    val stats = _state.value.currentStats
+                    trace("finalize_asset", if (ok) "finalized" else "finalize failed", error = if (ok) null else result, meshCount = stats?.meshCount, triangleCount = stats?.triangleCount)
                     if (ok) {
-                        _state.update { it.copy(phase = AgentPhase.Completed) }
+                        val finalTitle = title?.takeIf { it.isNotBlank() } ?: _state.value.currentTitle.ifBlank { "Untitled" }
+                        val meshes = stats?.meshCount ?: 0
+                        val tris = stats?.triangleCount ?: 0
+                        val verified = _state.value.glbVerified
+                        val msg = "Saved '$finalTitle' ($meshes meshes, $tris tris" + (if (verified) ", GLB verified" else "") + "). Ask me anything about this model or tell me what you'd like to tweak!"
+                        _state.update { it.copy(phase = AgentPhase.Completed, messages = it.messages + AgentChatMessage(role = "assistant", text = msg)) }
                         ToolOutcome.STOP
                     } else {
                         ToolOutcome.CONTINUE
@@ -357,14 +415,14 @@ class AgentSessionController(
             mediaFileStore.atomicWrite(File(mediaFileStore.outputDir(pid, assetId), "asset.js"), code.toByteArray(Charsets.UTF_8))
             val projFile = File(mediaFileStore.projectDir(pid), "project.json")
             if (!projFile.exists()) projFile.writeText("{}")
-            projectRepository.upsertProject(CaptureProject(projectId = pid, captureMode = CaptureMode.SNAP_PHOTO, projectJsonPath = "project.json", createdAtEpochMs = now, updatedAtEpochMs = now))
+            projectRepository.upsertProject(CaptureProject(projectId = pid, captureMode = chosenCaptureMode, projectJsonPath = "project.json", createdAtEpochMs = now, updatedAtEpochMs = now))
             val record = SavedAssetRecord(
                 assetId = assetId,
                 projectId = pid,
                 title = title,
                 summary = summary,
-                styleId = ArtStyleId.LOW_POLY,
-                captureMode = CaptureMode.SNAP_PHOTO,
+                styleId = chosenStyle,
+                captureMode = chosenCaptureMode,
                 settings = GenerationSettings(),
                 approximations = approximations,
                 providerId = "muse-ember",
@@ -402,7 +460,7 @@ class AgentSessionController(
     }
 }
 
-class AgentViewModel(val controller: AgentSessionController) : ViewModel() {
+class AgentViewModel(val controller: AgentSessionController, val bridge: com.threedphotos.app.feature.renderer.WebViewSandboxBridge? = null) : ViewModel() {
     val state: StateFlow<AgentSessionState> = controller.state
 }
 

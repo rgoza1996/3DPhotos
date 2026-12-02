@@ -1,6 +1,8 @@
 package com.threedphotos.app.feature.presets
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -57,13 +59,25 @@ fun GenerationSettingsSheet(settings: GenerationSettings, onSave: (GenerationSet
 fun PresetsScreen(vm: PresetsViewModel, modifier: Modifier = Modifier) {
     val pres by vm.presets.collectAsState()
     val active by vm.activeId.collectAsState()
-    Column(modifier.padding(16.dp)) {
-        Text("Presets", style = MaterialTheme.typography.headlineSmall)
-        pres.forEach { p ->
-            Row(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
-                Text(p.name + if (p.isBuiltIn) " (built-in)" else " (custom)")
-                Spacer(Modifier.weight(1f))
-                if (p.id == active) Text("Active") else Button(onClick = { vm.setActive(p.id) }) { Text("Activate") }
+    Column(modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Style Presets", style = MaterialTheme.typography.headlineSmall)
+    }
+    if (pres.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            Text("No presets yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    } else {
+        LazyColumn(modifier = modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(pres) { p ->
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(p.name, style = MaterialTheme.typography.titleSmall)
+                            Text(p.id + " · " + p.baseStyleId.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (p.id == active) AssistChip(onClick = {}, label = { Text("Active") }) else OutlinedButton(onClick = { vm.setActive(p.id) }) { Text("Activate") }
+                    }
+                }
             }
         }
     }

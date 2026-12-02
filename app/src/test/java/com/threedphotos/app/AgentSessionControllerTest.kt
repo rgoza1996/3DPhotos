@@ -5,6 +5,7 @@ import com.threedphotos.app.core.provider.*
 import com.threedphotos.app.core.storage.*
 import com.threedphotos.app.feature.agent.*
 import com.threedphotos.app.feature.renderer.*
+import com.threedphotos.app.provider.ember.MetaUsageTracker
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.test.TestScope
@@ -220,6 +221,120 @@ class AgentSessionControllerTest {
         assertTrue(c.state.value.phase is AgentPhase.Canceled)
         assertEquals(VALID_CODE, c.state.value.currentCodeJs)
         assertTrue(h.index.listAssets().isEmpty())
+    }
+
+    class HangingBridge(
+        private val delegate: FakeSandboxBridge = FakeSandboxBridge(),
+        val gate: CompletableDeferred<Unit> = CompletableDeferred()
+    ) : SandboxBridge {
+        var calls = 0
+        override suspend fun loadAndInspect(code: String, timeoutMs: Long): SandboxInspectResult {
+            calls++
+            if (calls == 1) gate.await()
+            return delegate.loadAndInspect(code, timeoutMs)
+        }
+        override suspend fun verifyGlbExport(timeoutMs: Long): Result<ByteArray> = delegate.verifyGlbExport(timeoutMs)
+    }
+
+    class CountingStore : com.threedphotos.app.provider.ember.UsageStore {
+        var rec = 0
+        override suspend fun load(): Triple<Int,Int,Int> = Triple(rec, 0, 0)
+        override suspend fun record(promptTokens: Int, completionTokens: Int) { rec++ }
+        override suspend fun reset() { rec = 0 }
+    }
+
+    private fun ToolResp2(vararg calls: AgentToolCall, usage: TokenUsage = TokenUsage(100, 50)) = toolResp(*calls, usage = usage)
+
+    @Test fun steeringQueuedWhileBridgeSuspendedDrainsAfterTool() = runTest {
+        val h = Harness()
+        val hang = HangingBridge()
+        val ctrl = AgentSessionController(provider = h.provider, bridge = hang, projectRepository = h.repo, mediaFileStore = h.store, usageTracker = null, maxSteps = 6, scope = this)
+        h.provider.script.add(toolResp(AgentToolCall("call_1", "render_and_inspect_3d", renderArgs(VALID_CODE))))
+        h.provider.script.add(noToolResp())
+        ctrl.start("s_steer", listOf(FAKE_IMAGE_B64), "", "goal")
+        // At this point first provider call returned, bridge is suspended in loadAndInspect
+        ctrl.sendUserMessage("make it red")
+        // Should be queued, not yet in chatMessages for next call, bubble shows isQueued
+        val queued = ctrl.state.value.messages.filter { it.isQueued }
+        assertTrue("expected 1 queued bubble, got " + queued.size, queued.size == 1)
+        assertEquals("make it red", queued.first().text)
+        hang.gate.complete(Unit)
+        waitUntil { ctrl.state.value.phase is AgentPhase.Completed }
+        // isQueued cleared after drain
+        assertTrue(ctrl.state.value.messages.all { !it.isQueued })
+        // Second provider call must contain tool result BEFORE steering note
+        assertTrue(h.provider.seenMessages.size >= 2)
+        val second = h.provider.seenMessages[1]
+        val toolIdx = second.indexOfFirst { it.role == "tool" }
+        val steerIdx = second.indexOfFirst { it.role == "user" && it.text?.contains("User steering note while building:") == true }
+        assertTrue("toolIdx=$toolIdx steerIdx=$steerIdx", toolIdx >= 0 && steerIdx >= 0 && toolIdx < steerIdx)
+    }
+
+    @Test fun steeringDuringFinalizeKeepsRunning() = runTest {
+        val h = Harness()
+        h.provider.hangOnCall = 2
+        h.provider.script.add(toolResp(AgentToolCall("call_1", "render_and_inspect_3d", renderArgs(VALID_CODE))))
+        h.provider.script.add(toolResp(AgentToolCall("call_2", "finalize_asset", finalizeArgs())))
+        h.provider.script.add(toolResp(AgentToolCall("call_3", "render_and_inspect_3d", renderArgs(VALID_CODE_V2))))
+        h.provider.script.add(toolResp(AgentToolCall("call_4", "finalize_asset", finalizeArgs("Final2"))))
+        val c = h.controller(this)
+        c.start("s_fin", listOf(FAKE_IMAGE_B64), "", "goal")
+        // wait for first render done and second call hanging
+        waitUntil { c.state.value.currentCodeJs != null }
+        // second call is hanging in chatWithTools; queue steering — it will be seen by finalize branch after hang releases
+        c.sendUserMessage("add gold cuff")
+        h.provider.hangGate.complete(Unit)
+        waitUntil { c.state.value.phase is AgentPhase.Completed }
+        // Because steering deferred the first finalize, a second render must have happened
+        assertTrue("expected 2 renders, got " + h.bridge.loadCallCount, h.bridge.loadCallCount == 2)
+        assertEquals(VALID_CODE_V2, c.state.value.currentCodeJs)
+    }
+
+    @Test fun postCompletionTextOnlyReplyAppendsWithoutOverwrite() = runTest {
+        val h = Harness()
+        h.provider.script.add(toolResp(AgentToolCall("call_1", "render_and_inspect_3d", renderArgs(VALID_CODE))))
+        h.provider.script.add(toolResp(AgentToolCall("call_2", "finalize_asset", finalizeArgs())))
+        val c = h.controller(this)
+        c.start("s_conv", listOf(FAKE_IMAGE_B64), "", "goal")
+        waitUntil { c.state.value.phase is AgentPhase.Completed }
+        val beforeCount = h.index.listAssets().size
+        val beforeCode = c.state.value.currentCodeJs
+        // conversational follow-up, text-only
+        h.provider.script.add(AgentChatResponse(assistantText = "It looks like matte plastic.", toolCalls = emptyList(), finishReason = "stop", usage = TokenUsage(5,5)))
+        c.sendUserMessage("what material is it?")
+        waitUntil { c.state.value.phase is AgentPhase.Completed && c.state.value.messages.any { it.text == "It looks like matte plastic." } }
+        // asset unchanged, code unchanged
+        assertEquals(beforeCount, h.index.listAssets().size)
+        assertEquals(beforeCode, c.state.value.currentCodeJs)
+    }
+
+    @Test fun doesNotDoubleRecordAndPersistsStyleAndCapture() = runTest {
+        val h = Harness()
+        val store = CountingStore()
+        val tracker = MetaUsageTracker(store)
+        h.provider.script.add(toolResp(AgentToolCall("call_1", "render_and_inspect_3d", renderArgs(VALID_CODE))))
+        h.provider.script.add(toolResp(AgentToolCall("call_2", "finalize_asset", finalizeArgs())))
+        val c = AgentSessionController(provider = h.provider, bridge = h.bridge, projectRepository = h.repo, mediaFileStore = h.store, usageTracker = tracker, maxSteps = 6, scope = this)
+        c.start("s_style", listOf(FAKE_IMAGE_B64), "Pixelated", "goal", styleId = ArtStyleId.PIXELATED, captureMode = CaptureMode.PRO_VIDEO)
+        waitUntil { c.state.value.phase is AgentPhase.Completed }
+        // controller must NOT double-record; onDecodedResponse is the only recorder, and no client was used here
+        assertEquals("controller must not call usageTracker.record", 0, store.rec)
+        assertTrue(c.state.value.totalPromptTokens > 0)
+        val rec = h.index.listAssets().first()
+        assertEquals(ArtStyleId.PIXELATED, rec.styleId)
+        assertEquals(CaptureMode.PRO_VIDEO, rec.captureMode)
+    }
+
+    @Test fun perStepStatsRecorded() = runTest {
+        val h = Harness()
+        h.provider.script.add(toolResp(AgentToolCall("call_1", "render_and_inspect_3d", renderArgs(VALID_CODE))))
+        h.provider.script.add(toolResp(AgentToolCall("call_2", "finalize_asset", finalizeArgs())))
+        val c = h.controller(this)
+        c.start("s_stats", listOf(FAKE_IMAGE_B64), "", "goal")
+        waitUntil { c.state.value.phase is AgentPhase.Completed }
+        val renderEntry = c.state.value.trace.first { it.toolName == "render_and_inspect_3d" }
+        assertEquals(3, renderEntry.meshCount)
+        assertEquals(42, renderEntry.triangleCount)
     }
 
     @Test fun finalizeBeforeRenderRejected() = runTest {

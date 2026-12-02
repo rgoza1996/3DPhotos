@@ -36,6 +36,18 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.serialization.json.Json
 import java.io.File
 
+data class AgentLaunchData(
+    val images: List<String>,
+    val styleLabel: String,
+    val userGoal: String? = null,
+    val styleId: com.threedphotos.app.core.model.ArtStyleId = com.threedphotos.app.core.model.ArtStyleId.LOW_POLY,
+    val captureMode: com.threedphotos.app.core.model.CaptureMode = com.threedphotos.app.core.model.CaptureMode.SNAP_PHOTO,
+    val initialCode: String? = null,
+    val initialTitle: String = "",
+    val initialSummary: String = "",
+    val initialApproximations: List<String> = emptyList()
+)
+
 interface AppContainer {
     val appScope: CoroutineScope
     val json: Json
@@ -48,9 +60,9 @@ interface AppContainer {
     val glbExportController: GlbExportController
     val generationJobCoordinator: GenerationJobCoordinator
     val agentBridge: WebViewSandboxBridge
-    var pendingAgentRefs: Map<String, Pair<List<String>, String>>
-    fun stashAgentLaunch(sessionId: String, images: List<String>, styleLabel: String)
-    fun consumeAgentLaunch(sessionId: String): Pair<List<String>, String>?
+    var pendingAgentRefs: Map<String, AgentLaunchData>
+    fun stashAgentLaunch(sessionId: String, images: List<String>, styleLabel: String, userGoal: String? = null, styleId: com.threedphotos.app.core.model.ArtStyleId = com.threedphotos.app.core.model.ArtStyleId.LOW_POLY, captureMode: com.threedphotos.app.core.model.CaptureMode = com.threedphotos.app.core.model.CaptureMode.SNAP_PHOTO, initialCode: String? = null, initialTitle: String = "", initialSummary: String = "", initialApproximations: List<String> = emptyList())
+    fun consumeAgentLaunch(sessionId: String): AgentLaunchData?
     fun createSettingsViewModel(): SettingsViewModel
     fun createPreviewComparisonViewModel(initialOutputs: List<GenerationOutput> = emptyList()): PreviewComparisonViewModel
     fun createPresetsViewModel(): PresetsViewModel
@@ -76,11 +88,11 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
     override val glbExportController = GlbExportController()
     override val generationJobCoordinator = GenerationJobCoordinator(emberProvider, mediaFileStore, projectRepository, appScope)
     override val agentBridge = WebViewSandboxBridge()
-    override var pendingAgentRefs: Map<String, Pair<List<String>, String>> = emptyMap()
-    override fun stashAgentLaunch(sessionId: String, images: List<String>, styleLabel: String) {
-        pendingAgentRefs = pendingAgentRefs.toMutableMap().apply { put(sessionId, Pair(images, styleLabel)) }
+    override var pendingAgentRefs: Map<String, AgentLaunchData> = emptyMap()
+    override fun stashAgentLaunch(sessionId: String, images: List<String>, styleLabel: String, userGoal: String?, styleId: com.threedphotos.app.core.model.ArtStyleId, captureMode: com.threedphotos.app.core.model.CaptureMode, initialCode: String?, initialTitle: String, initialSummary: String, initialApproximations: List<String>) {
+        pendingAgentRefs = pendingAgentRefs.toMutableMap().apply { put(sessionId, AgentLaunchData(images, styleLabel, userGoal, styleId, captureMode, initialCode, initialTitle, initialSummary, initialApproximations)) }
     }
-    override fun consumeAgentLaunch(sessionId: String): Pair<List<String>, String>? {
+    override fun consumeAgentLaunch(sessionId: String): AgentLaunchData? {
         val data = pendingAgentRefs[sessionId] ?: return null
         pendingAgentRefs = pendingAgentRefs.toMutableMap().apply { remove(sessionId) }
         return data
@@ -92,14 +104,15 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
     override fun createSnapViewModel() = SnapViewModel(emberProvider, context.applicationContext, ImagePrepHelper(context.applicationContext.filesDir))
     override fun createProVideoViewModel() = ProVideoViewModel(emberProvider, context.applicationContext, VideoFrameExtractor())
     override fun createAgentViewModel(sessionId: String, referenceImagesBase64: List<String>, styleLabel: String): AgentViewModel {
+        val freshBridge = WebViewSandboxBridge()
         val controller = AgentSessionController(
             provider = providerRegistry.providerFor("muse-ember") as AiProvider,
-            bridge = agentBridge,
+            bridge = freshBridge,
             projectRepository = projectRepository,
             mediaFileStore = mediaFileStore,
             usageTracker = usageTracker,
             scope = appScope
         )
-        return AgentViewModel(controller)
+        return AgentViewModel(controller, freshBridge)
     }
 }

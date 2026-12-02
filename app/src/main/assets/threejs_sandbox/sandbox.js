@@ -79,6 +79,7 @@ function loadAsset(code, requestSeq){
     const result = fn(THREE, safeDocument, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined);
     disposeTree(assetContainer); assetContainer.clear();
     if(!result || (!result.isGroup && !result.isMesh)) { send({type:'sandboxError', requestSeq, code:'INVALID_ASSET_RETURN', message:'bad return'}); return; }
+    assetContainer.position.set(0, 0, 0); assetContainer.rotation.set(0, 0, 0); assetContainer.scale.set(1, 1, 1); assetContainer.updateMatrixWorld(true);
     assetContainer.add(result);
     let meshCount=0, triCount=0, texCount=0;
     result.traverse(o=>{
@@ -97,6 +98,7 @@ function loadAsset(code, requestSeq){
     const execMs=Math.round(performance.now()-start);
     if(execMs > 3000){ disposeTree(assetContainer); assetContainer.clear(); send({type:'sandboxError', requestSeq, code:'EXECUTION_TIMEOUT', message:'timeout'}); return; }
     frameAsset(box);
+    setCameraView('three_quarter');
     send({type:'assetLoaded', requestSeq, stats:{meshCount, triangleCount: Math.round(triCount), boundingSize:[size.x,size.y,size.z]}, executionMs: execMs});
   }catch(e){ send({type:'sandboxError', requestSeq, code:'RUNTIME_EXCEPTION', message:String(e).slice(0,300)}); }
 }

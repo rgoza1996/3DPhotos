@@ -98,6 +98,31 @@ class ToolCallingTest {
         srv.shutdown()
     }
 
+
+    @Test fun assistantToolCallArgumentsSerializedAsString() = runTest {
+        val srv = MockWebServer()
+        srv.enqueue(MockResponse().setResponseCode(200).setBody("{\"choices\":[{\"message\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}").addHeader("Content-Type","application/json"))
+        srv.start()
+        val client = MetaModelApiClient(baseUrl = srv.url("/").toString())
+        val provider = MetaEmberProvider(fakeSecretStore(), client = client)
+        val tools = listOf(AgentToolDefinition("f","desc","{\"type\":\"object\"}"))
+        val msgs = listOf(
+            AgentChatTurn("assistant", null, toolCalls = listOf(AgentToolCall("call_x","inspect","{\"x\":1}")))
+        )
+        val res = provider.chatWithTools(msgs, tools)
+        assertNull(res.error)
+        val body = srv.takeRequest().body.readUtf8()
+        val parsed = Json.parseToJsonElement(body).jsonObject
+        val messages = parsed["messages"]!!.jsonArray
+        val assistantMsg = messages[0].jsonObject
+        val toolCalls = assistantMsg["tool_calls"]!!.jsonArray
+        val argsEl = toolCalls[0].jsonObject["function"]!!.jsonObject["arguments"]!!
+        assertTrue("arguments must be JsonPrimitive string, was " + argsEl::class.simpleName, argsEl is JsonPrimitive)
+        assertFalse("arguments must NOT be JsonObject", argsEl is JsonObject)
+        assertEquals("{\"x\":1}", (argsEl as JsonPrimitive).content)
+        srv.shutdown()
+    }
+
     @Test fun chatWithToolsRecordsUsageOnToolCallResponse() = runTest {
         var recorded: TokenUsage? = null
         val srv = MockWebServer()

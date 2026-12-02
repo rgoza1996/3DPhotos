@@ -188,6 +188,11 @@ class WebViewSandboxBridge : SandboxBridge {
                 if (seq != null && deferred != null && seq == pendingAssetSeq && !deferred.isCompleted) {
                     deferred.complete(SandboxInspectResult.Failure(msg.code ?: "SANDBOX_ERROR", msg.message ?: "sandbox error"))
                 }
+                val snapSeq = msg.requestSeq
+                val snapDeferred = pendingSnapshotDeferred
+                if (snapSeq != null && snapDeferred != null && snapSeq == pendingSnapshotSeq && !snapDeferred.isCompleted) {
+                    snapDeferred.completeExceptionally(IllegalStateException(msg.message ?: "snapshot capture failed"))
+                }
             }
             "snapshotsReady" -> {
                 val seq = msg.requestSeq
@@ -288,7 +293,11 @@ class WebViewSandboxBridge : SandboxBridge {
                         val arr = JsonArray(listOf("front", "three_quarter", "side", "top").map { kotlinx.serialization.json.JsonPrimitive(it) })
                         put("angles", arr)
                     })
-                    val snapshots = withTimeoutOrNull(deadlineMs) { snapDeferred.await() }
+                    val snapshots: List<RenderSnapshot>? = try {
+                        withTimeoutOrNull(deadlineMs) { snapDeferred.await() }
+                    } catch (e: Exception) {
+                        return SandboxInspectResult.Failure("SANDBOX_ERROR", e.message ?: "snapshot capture failed")
+                    }
                     if (snapshots == null) {
                         return SandboxInspectResult.Failure("TIMEOUT", "timeout waiting for snapshotsReady requestSeq=$snapSeq")
                     }
@@ -424,7 +433,7 @@ fun ThreeJsSandboxWebView(
                 replyProxy = proxy
                 loaded = true
                 showReload = false
-                if (code.isNotBlank()) {
+                if (bridge == null && code.isNotBlank()) {
                     requestSeq++
                     proxy.postMessage(buildJsonObject { put("type", "loadAsset"); put("code", code); put("requestSeq", requestSeq) }.toString())
                 }
@@ -432,24 +441,33 @@ fun ThreeJsSandboxWebView(
             "assetLoaded" -> { loaded = true; msg.stats?.let { onStats(it) }; onReady() }
             "sandboxError" -> { errorBanner = msg.message ?: "sandbox error" }
             "exportChunk" -> {
-                val idx = msg.index ?: 0
-                exportChunks[idx] = msg.base64Slice ?: ""
-                exportTotal = msg.totalChunks
+                if (msg.exportId != null && msg.exportId == exportId) {
+                    val idx = msg.index ?: 0
+                    exportChunks[idx] = msg.base64Slice ?: ""
+                    exportTotal = msg.totalChunks
+                }
             }
             "exportComplete" -> {
-                val total = msg.totalChunks ?: exportChunks.size
-                val ordered = (0 until total).map { exportChunks[it] ?: "" }
-                if (ordered.all { it.isNotEmpty() }) {
-                    val bytes = glbController.assembleChunks(ordered)
-                    if (glbController.validateGlb(bytes) && bytes.size == msg.byteLength) onGlbExported(bytes) else onExportError("GLB validation failed")
-                } else onExportError("Missing chunks")
-                exportChunks.clear()
+                if (msg.exportId != null && msg.exportId == exportId) {
+                    val total = msg.totalChunks ?: exportChunks.size
+                    val ordered = (0 until total).map { exportChunks[it] ?: "" }
+                    if (ordered.all { it.isNotEmpty() }) {
+                        val bytes = glbController.assembleChunks(ordered)
+                        if (glbController.validateGlb(bytes) && bytes.size == msg.byteLength) onGlbExported(bytes) else onExportError("GLB validation failed")
+                    } else onExportError("Missing chunks")
+                    exportChunks.clear()
+                }
             }
-            "exportError" -> { onExportError(msg.message ?: "export failed"); exportChunks.clear() }
+            "exportError" -> {
+                if (msg.exportId != null && msg.exportId == exportId) {
+                    onExportError(msg.message ?: "export failed")
+                    exportChunks.clear()
+                }
+            }
         }
     }
     LaunchedEffect(code, loaded, replyProxy) {
-        if (loaded && replyProxy != null && code.isNotBlank()) {
+        if (bridge == null && loaded && replyProxy != null && code.isNotBlank()) {
             requestSeq++
             try { replyProxy?.postMessage(buildJsonObject { put("type", "loadAsset"); put("code", code); put("requestSeq", requestSeq) }.toString()) } catch (_: Exception) {}
         }
@@ -465,7 +483,7 @@ fun ThreeJsSandboxWebView(
     }
     LaunchedEffect(backgroundDark, replyProxy, loaded) {
         if (loaded && replyProxy != null) {
-            val hex = if (backgroundDark) "#181C24" else "#F4F6FA"
+            val hex = if (backgroundDark) "#222836" else "#F4F6FA"
             try { replyProxy?.postMessage("""{"type":"setBackground","backgroundHex":"$hex","requestSeq":$requestSeq}""") } catch (_: Exception) {}
         }
     }
@@ -518,6 +536,7 @@ fun ThreeJsSandboxWebView(
     }
 }
 
+/** Legacy one-shot preview. Prefer Agent Studio viewport for new flows. */
 @Composable
 fun PreviewComparisonScreen(outputs: List<GenerationOutput>, onSelect: (Int)->Unit = {}, modifier: Modifier = Modifier, onExportGlb: ()->Unit = {}, onRetryOutput: (String)->Unit = {}) {
     var selected by remember { mutableStateOf(0) }

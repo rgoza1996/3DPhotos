@@ -429,8 +429,7 @@ class MetaEmberProvider(
                                 put("type", "function")
                                 put("function", buildJsonObject {
                                     put("name", tc.name)
-                                    val argsEl = try { json.parseToJsonElement(tc.argumentsJson) } catch (_: Exception) { buildJsonObject {} }
-                                    put("arguments", argsEl)
+                                    put("arguments", tc.argumentsJson)
                                 })
                             })
                         }
