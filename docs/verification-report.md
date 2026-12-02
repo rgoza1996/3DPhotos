@@ -1,7 +1,9 @@
 # 3DPhotos Verification Report
 
 ## Offline Tests (Passed) - Post-Remediation
-- `./gradlew testDebugUnitTest assembleDebug compileDebugAndroidTestKotlin lintDebug --rerun-tasks` — **68 tests, 0 failures, 0 skipped, 0 lint errors, 60 lint warnings** (warnings are non-blocking: ApplySharedPref, DefaultLocale, ExifInterface, MissingOnRenderProcessGone, AndroidGradlePluginVersion, GradleDependency)
+- `./gradlew testDebugUnitTest assembleDebug compileDebugAndroidTestKotlin lintDebug --rerun-tasks` — **70 tests, 0 failures, 0 skipped, 0 lint errors, 60 lint warnings** (warnings are non-blocking: ApplySharedPref, DefaultLocale, ExifInterface, MissingOnRenderProcessGone, AndroidGradlePluginVersion, GradleDependency)
+- `./gradlew connectedDebugAndroidTest` on **SM-F741U (R5CXB0NA7HH, Android 17 / API 37)** — **7 tests, 0 failures, 0 skipped**: 4× `ThreeJsSandboxSecurityTest` (lockdown, 0 `@JavascriptInterface`, 0 TCP loopback, 403) + 3× `OnDeviceEndToEndTest` (real WebView `sandboxReady threeVersion="170"` -> `assetLoaded meshCount>0` -> valid binary GLB v2; Keystore+Tink round-trip on `_android_test_slot`; SQLite `PRAGMA foreign_keys=ON` upsert/rename/ON DELETE CASCADE)
+- `adb install -r app-debug.apk` (77M) + `am start -n com.threedphotos.app/.MainActivity` on SM-F741U → PID 6157 alive after 3s; `logcat -d` shows **zero** `Uncaught TypeError`, zero `AndroidRuntime` exceptions, zero crashes (postMessage 1-arg fix, favicon banner suppression verified on device)
 - `./gradlew assembleDebug` — APK 77M at `app/build/outputs/apk/debug/app-debug.apk`
 - `./gradlew compileDebugAndroidTestKotlin` — passes (4 WebView security checks including `configureSandboxWebView` lockdown, zero `@JavascriptInterface`, 0 TCP loopback)
 - `./gradlew lintDebug` — 0 errors, 60 warnings (see XML) — never claim 0 warnings if warnings exist

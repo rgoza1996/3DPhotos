@@ -108,8 +108,11 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
                 val jobId = backStackEntry.arguments?.getString("jobId") ?: ""
                 val jobs = container?.generationJobCoordinator?.jobsFlow?.collectAsState()?.value ?: emptyList()
                 val job = jobs.firstOrNull { it.id == jobId }
-                com.threedphotos.app.feature.renderer.PreviewComparisonScreen(outputs = job?.outputs ?: emptyList())
-                Text("Preview jobId: " + jobId)
+                val scope = androidx.compose.runtime.rememberCoroutineScope()
+                com.threedphotos.app.feature.renderer.PreviewComparisonScreen(
+                    outputs = job?.outputs ?: emptyList(),
+                    onRetryOutput = { outputId -> scope.launch { container?.generationJobCoordinator?.retryOutput(jobId, outputId) } }
+                )
             }
             composable(AppDestination.AssetDetail.route) { backStackEntry ->
                 val assetId = backStackEntry.arguments?.getString("assetId") ?: ""

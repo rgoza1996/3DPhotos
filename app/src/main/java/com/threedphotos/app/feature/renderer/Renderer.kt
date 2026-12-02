@@ -7,6 +7,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import androidx.webkit.JavaScriptReplyProxy
@@ -256,7 +257,9 @@ fun ThreeJsSandboxWebView(
                         factory = { ctx ->
                             val wv = WebView(ctx)
                             configureSandboxWebView(wv, onMessage = onMessage, onBlocked = { url ->
-                                errorBanner = "Blocked: " + url
+                                if (!url.endsWith("/favicon.ico")) {
+                                    errorBanner = "Blocked: " + url
+                                }
                             })
                             wv.loadUrl("https://appassets.androidplatform.net/assets/threejs_sandbox/index.html")
                             wv
@@ -270,14 +273,14 @@ fun ThreeJsSandboxWebView(
 }
 
 @Composable
-fun PreviewComparisonScreen(outputs: List<GenerationOutput>, onSelect: (Int)->Unit = {}, modifier: Modifier = Modifier, onExportGlb: ()->Unit = {}) {
+fun PreviewComparisonScreen(outputs: List<GenerationOutput>, onSelect: (Int)->Unit = {}, modifier: Modifier = Modifier, onExportGlb: ()->Unit = {}, onRetryOutput: (String)->Unit = {}) {
     var selected by remember { mutableStateOf(0) }
     var backgroundDark by remember { mutableStateOf(true) }
     var cameraPreset by remember { mutableStateOf("front") }
     var exportTrigger by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val vm = remember { PreviewComparisonViewModel() }
-    Column(modifier) {
+    Column(modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Preview comparison - " + outputs.size + " variations")
         Text("This is an artistic approximation; not a biometric clone.")
         Text("providerId=muse-ember modelId=muse-ember-1.0")
@@ -299,6 +302,23 @@ fun PreviewComparisonScreen(outputs: List<GenerationOutput>, onSelect: (Int)->Un
         if (outputs.isNotEmpty()) {
             val cur = outputs[selected]
             Text("Variation " + cur.variationIndex + "/" + cur.variationTotal + " - " + cur.status + " - " + cur.asset?.title.orEmpty())
+            if (cur.status == OutputStatus.FAILED || cur.error != null) {
+                Card {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text("Generation failed: " + (cur.error ?: "Unknown error"))
+                        if ((cur.error ?: "").contains("Missing credentials")) {
+                            Text("Enter your Meta API key in Settings first.")
+                        }
+                        Button(onClick = { onRetryOutput(cur.id) }) { Text("Retry") }
+                    }
+                }
+            } else if (cur.status == OutputStatus.IN_PROGRESS || cur.status == OutputStatus.QUEUED) {
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    CircularProgressIndicator()
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text("Generating 3D model with Meta Muse Ember...")
+                }
+            }
             cur.asset?.approximations?.forEach { Text("\u2022 " + it) }
             ThreeJsSandboxWebView(
                 code = cur.asset?.codeJs ?: "",

@@ -315,15 +315,22 @@ object ThreeJsStaticValidator {
         // Unicode escapes
         if (withoutComments.contains("\\u") && Regex("""u[0-9a-fA-F]{4}""").containsMatchIn(withoutComments)) violations.add("unicode escape")
         if (withoutComments.contains("\\u{")) violations.add("unicode braced escape")
-        // window/parent/top chains
+        // window/parent/top chains — allow locally declared (const/let/var) top/parent/window variables; always block location and undeclared globals
         for (c in FORBIDDEN_WINDOW_CHAIN) {
-            if (Regex("""(?<![A-Za-z0-9_\$])""" + c + """(\.|\[)""").containsMatchIn(withoutComments)) violations.add(c + " chain forbidden")
+            if (Regex("""(?<![A-Za-z0-9_\$])""" + c + """(\.|\[)""").containsMatchIn(withoutComments)) {
+                val isDeclaredLocal = c != "location" && Regex("""(let|const|var)\s+""" + c + """\b""").containsMatchIn(withoutComments)
+                if (!isDeclaredLocal) violations.add(c + " chain forbidden")
+            }
         }
+        val windowDeclaredLocally = Regex("""(let|const|var)\s+window\b""").containsMatchIn(withoutComments)
         if (Regex("""\b(document|window)\s*\.""").containsMatchIn(withoutComments)) {
             // Allow document.createElement canvas as safe; check if any document. remains after removing canvas usage
             var tmp = executable
             tmp = tmp.replace(Regex("""document\s*\.\s*createElement\s*\(\s*canvas\s*\)"""), "")
             tmp = tmp.replace(Regex("""document\s*\.\s*createElement"""), "")
+            if (windowDeclaredLocally) {
+                tmp = tmp.replace(Regex("""(?<![A-Za-z0-9_\$])window\s*\.""") , "")
+            }
             if (Regex("""(?<![A-Za-z0-9_\$])document\s*\.""").containsMatchIn(tmp) || Regex("""(?<![A-Za-z0-9_\$])window\s*\.""").containsMatchIn(tmp)) {
                 violations.add("bare document forbidden")
             }

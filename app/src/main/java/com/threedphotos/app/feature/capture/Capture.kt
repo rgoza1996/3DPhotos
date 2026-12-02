@@ -363,6 +363,8 @@ fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.j
     var hasPermission by remember { mutableStateOf(false) }
     var flashEnabled by remember { mutableStateOf(false) }
     var showCostConfirm by remember { mutableStateOf(false) }
+    var isGenerating by remember { mutableStateOf(false) }
+    var needsPhoto by remember { mutableStateOf(false) }
     val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
     val snapContext = androidx.compose.ui.platform.LocalContext.current
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
@@ -431,16 +433,57 @@ fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.j
             Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Grant Camera") }
             Button(onClick = { galleryLauncher.launch("image/*") }) { Text("Use Gallery") }
         }
+        Card(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                when (val s = snapState) {
+                    is SnapUiState.ReviewCapturedPhoto -> {
+                        Text("Photo captured — ready to generate")
+                        when (val a = s.analysisState) {
+                            is AnalysisStatus.Analyzing -> Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                CircularProgressIndicator()
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Analyzing...")
+                            }
+                            is AnalysisStatus.Ready -> Text("Ready: " + a.result.objectLabel + " — " + a.result.summary)
+                            is AnalysisStatus.Failed -> Text("Analysis failed: " + (a.error.message ?: "unknown error"))
+                            is AnalysisStatus.Idle -> Text("Analysis idle")
+                        }
+                        if (isGenerating) {
+                            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                                CircularProgressIndicator()
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Generating...")
+                            }
+                        }
+                    }
+                    is SnapUiState.CameraReady -> Text("Capture or select a photo to begin")
+                    is SnapUiState.PermissionRequired -> Text("Camera permission required")
+                }
+                if (needsPhoto) {
+                    Text("Capture or select a photo first")
+                }
+            }
+        }
         ArtStyleSelector(selected = currentStyle, onSelect = { vm.updateStyle(it) })
         VariationCountSelector(count = currentCount, onChange = { vm.updateVariationCount(it) })
         TextButton(onClick = {
+            val b64 = vm.currentUploadBase64()
+            if (b64 == null) {
+                needsPhoto = true
+                return@TextButton
+            }
+            needsPhoto = false
             val total = plan.totalRequestedOutputs()
             if (total > 1 || (isMultiClip && total >= 1)) showCostConfirm = true else {
                 scope.launch {
-                    val b64 = vm.currentUploadBase64() ?: return@launch
-                    val pid = snapProjectId ?: "snap"
-                    val job = jobCoordinator?.startBatch(pid, plan, snapSettings, listOf(b64), false)
-                    if (job != null) onPreview(job.id) else onGenerate()
+                    isGenerating = true
+                    try {
+                        val pid = snapProjectId ?: "snap"
+                        val job = jobCoordinator?.startBatch(pid, plan, snapSettings, listOf(b64), false)
+                        if (job != null) onPreview(job.id) else onGenerate()
+                    } finally {
+                        isGenerating = false
+                    }
                 }
             }
         }) { Text("Generate 3D") }
@@ -448,11 +491,21 @@ fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.j
             com.threedphotos.app.feature.jobs.BatchCostConfirmationDialog(plan = plan, isMultiClip = isMultiClip,
                 onConfirm = {
                     showCostConfirm = false
+                    val b64 = vm.currentUploadBase64()
+                    if (b64 == null) {
+                        needsPhoto = true
+                        return@BatchCostConfirmationDialog
+                    }
+                    needsPhoto = false
                     scope.launch {
-                        val b64 = vm.currentUploadBase64() ?: return@launch
-                        val pid = snapProjectId ?: "snap"
-                        val job = jobCoordinator?.startBatch(pid, plan, snapSettings, listOf(b64), false)
-                        if (job != null) onPreview(job.id) else onGenerate()
+                        isGenerating = true
+                        try {
+                            val pid = snapProjectId ?: "snap"
+                            val job = jobCoordinator?.startBatch(pid, plan, snapSettings, listOf(b64), false)
+                            if (job != null) onPreview(job.id) else onGenerate()
+                        } finally {
+                            isGenerating = false
+                        }
                     }
                 },
                 onDismiss = { showCostConfirm = false })

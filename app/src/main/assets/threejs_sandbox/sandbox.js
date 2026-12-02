@@ -10,7 +10,7 @@ const capturedBridge = bridge;
 try { Object.defineProperty(globalThis, 'threedphotosBridge', { value: undefined, configurable: false, writable: false }); } catch(_){}
 function bridgeSend(msg){
   try {
-    if (capturedBridge && capturedBridge.postMessage) capturedBridge.postMessage(JSON.stringify(msg), '*');
+    if (capturedBridge && capturedBridge.postMessage) capturedBridge.postMessage(JSON.stringify(msg));
   } catch(_){}
   try { window.parent.postMessage(JSON.stringify(msg), '*'); } catch(_){}
 }
@@ -30,7 +30,7 @@ const dir = new THREE.DirectionalLight(0xffffff,1.2);
 dir.position.set(3,5,2);
 lightingRig.add(hemi,dir); scene.add(lightingRig);
 const gridHelper = new THREE.GridHelper(4, 8, 0x444444, 0x222222); scene.add(gridHelper);
-function send(msg){ if(capturedBridge && capturedBridge.postMessage) capturedBridge.postMessage(JSON.stringify(msg), '*'); }
+function send(msg){ if(capturedBridge && capturedBridge.postMessage) capturedBridge.postMessage(JSON.stringify(msg)); }
 function disposeTree(root){
   root.traverse(o=>{
     if(o.geometry) o.geometry.dispose();
@@ -106,7 +106,7 @@ function handleMessage(msg){
 }
 // Dual listener: WebViewCompat.addWebMessageListener via bridge.onmessage AND window message for local verification
 try {
-  if (capturedBridge && capturedBridge.onmessage !== undefined) {
+  if (capturedBridge) {
     const prev = capturedBridge.onmessage;
     capturedBridge.onmessage = (ev)=>{ try{ handleMessage(typeof ev.data==='string'? JSON.parse(ev.data): ev.data);}catch(_){} if(prev) try{prev(ev);}catch(_){} };
   }
@@ -115,6 +115,13 @@ window.addEventListener('message', (ev)=>{
   let msg; try{ msg= typeof ev.data==='string'? JSON.parse(ev.data): ev.data; }catch(_){ return; }
   if (ev.source !== window.parent && ev.source !== window) return;
   handleMessage(msg);
+});
+window.addEventListener('resize', ()=>{
+  try {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  } catch(_){}
 });
 renderer.setAnimationLoop(()=>{ controls.update(); renderer.render(scene,camera); });
 send({type:'sandboxReady', protocolVersion:'1.0', threeVersion: THREE.REVISION});

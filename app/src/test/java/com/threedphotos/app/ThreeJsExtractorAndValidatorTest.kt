@@ -41,6 +41,18 @@ class ThreeJsExtractorAndValidatorTest {
             assertFalse("should block: " + code, ThreeJsStaticValidator.validate(code).isValid)
         }
     }
+    @Test fun validatorAllowsLocallyDeclaredTop() {
+        val code = "function createAsset(THREE){ const top = new THREE.Mesh(new THREE.BoxGeometry(1,1,1)); top.position.y = 1; return top; }"
+        assertTrue(ThreeJsStaticValidator.validate(code).isValid)
+    }
+    @Test fun validatorBlocksUndeclaredTopLocationAndWindowLocation() {
+        val topCode = "function createAsset(THREE){ const g = new THREE.Group(); top.location = 'http://evil'; return g; }"
+        assertFalse(ThreeJsStaticValidator.validate(topCode).isValid)
+        val windowCode = "function createAsset(THREE){ window.location = 'http://evil'; return new THREE.Group(); }"
+        assertFalse(ThreeJsStaticValidator.validate(windowCode).isValid)
+        val parentCode = "function createAsset(THREE){ parent.postMessage('x'); return new THREE.Group(); }"
+        assertFalse(ThreeJsStaticValidator.validate(parentCode).isValid)
+    }
     @Test fun validatorAllowsSafeCanvasTexture() {
         val code = "function createAsset(THREE){ const c=document.createElement('canvas'); const t=new THREE.CanvasTexture(c); t.magFilter=THREE.NearestFilter; return new THREE.Group(); }"
         assertTrue(ThreeJsStaticValidator.validate(code).isValid)
