@@ -91,6 +91,7 @@ class MetaEmberProviderTest {
         assertEquals(5, recorded!!.completionTokens)
         val body = srv.takeRequest().body.readUtf8()
         assertTrue("analyzeReference should send max_tokens 4096, was: " + body, body.contains("\"max_tokens\":4096"))
+        assertTrue("analyzeReference should send reasoning_effort low, was: " + body, body.contains("\"reasoning_effort\":\"low\""))
         srv.shutdown()
     }
     @Test fun validateConnectionUses512MaxTokens() = runTest {
@@ -103,9 +104,10 @@ class MetaEmberProviderTest {
         assertNull(res.error)
         val body = srv.takeRequest().body.readUtf8()
         assertTrue("validateConnection should send max_tokens 512, was: " + body, body.contains("\"max_tokens\":512"))
+        assertTrue("validateConnection should send reasoning_effort minimal, was: " + body, body.contains("\"reasoning_effort\":\"minimal\""))
         srv.shutdown()
     }
-    @Test fun generateAssetUses12288MaxTokens() = runTest {
+    @Test fun generateAssetUsesReasoningEffortMediumAnd32768() = runTest {
         val srv = MockWebServer()
         srv.enqueue(MockResponse().setResponseCode(200).setBody("{\"choices\":[{\"message\":{\"content\":\"{\\\"title\\\":\\\"Mug\\\",\\\"summary\\\":\\\"mug\\\",\\\"approximations\\\":[\\\"a\\\"],\\\"code\\\":\\\"function createAsset(THREE){ return new THREE.Group(); }\\\"}\"}}],\"usage\":{\"prompt_tokens\":89,\"completion_tokens\":1970}}").addHeader("Content-Type","application/json"))
         srv.start()
@@ -114,7 +116,8 @@ class MetaEmberProviderTest {
         val res = provider.generateAsset(AssetGenerationRequest("p1", OutputTargetSpec(ArtStyleId.LOW_POLY, GenerationSettings()), null, listOf("aGVsbG8=")))
         assertNull(res.error)
         val body = srv.takeRequest().body.readUtf8()
-        assertTrue("generateAsset should send max_tokens 12288, was: " + body, body.contains("\"max_tokens\":12288"))
+        assertTrue("generateAsset should send max_tokens 32768, was: " + body, body.contains("\"max_tokens\":32768"))
+        assertTrue("generateAsset should send reasoning_effort medium, was: " + body, body.contains("\"reasoning_effort\":\"medium\""))
         srv.shutdown()
     }
     @Test fun analyzeReferenceSucceedsWithFencedJson() = runTest {
@@ -161,6 +164,18 @@ class MetaEmberProviderTest {
         assertNotNull(reason)
         assertFalse(reason == "null")
         assertTrue("expected validator reason, was: " + reason, reason!!.startsWith("validator:"))
+        srv.shutdown()
+    }
+    @Test fun generateAssetIncludesAnalysisSummaryWhenProvided() = runTest {
+        val srv = MockWebServer()
+        srv.enqueue(MockResponse().setResponseCode(200).setBody("{\"choices\":[{\"message\":{\"content\":\"{\\\"title\\\":\\\"Mug\\\",\\\"summary\\\":\\\"mug\\\",\\\"approximations\\\":[\\\"a\\\"],\\\"code\\\":\\\"function createAsset(THREE){ return new THREE.Group(); }\\\"}\"}}],\"usage\":{\"prompt_tokens\":89,\"completion_tokens\":1970}}").addHeader("Content-Type","application/json"))
+        srv.start()
+        val provider = MetaEmberProvider(fakeSecretStore(), client = MetaModelApiClient(baseUrl = srv.url("/").toString()))
+        val analysis = AnalysisResult("Mug", "a ceramic mug", listOf("front"), emptyList())
+        val res = provider.generateAsset(AssetGenerationRequest("p1", OutputTargetSpec(ArtStyleId.LOW_POLY, GenerationSettings()), analysis, listOf("aGVsbG8=")))
+        assertNull(res.error)
+        val body = srv.takeRequest().body.readUtf8()
+        assertTrue("generateAsset should include analysis summary, was: " + body, body.contains("a ceramic mug"))
         srv.shutdown()
     }
     @Test fun usageCostCalculation() {

@@ -219,6 +219,7 @@ class MetaEmberProvider(
         val payload = buildJsonObject {
             put("model", MetaEmberConstants.MODEL_ID)
             put("temperature", 0.0)
+            put("reasoning_effort", "minimal")
             put("max_tokens", 512)
             put("stream", false)
             putJsonArray("messages") {
@@ -254,6 +255,7 @@ class MetaEmberProvider(
         val payload = buildJsonObject {
             put("model", MetaEmberConstants.MODEL_ID)
             put("temperature", 0.2)
+            put("reasoning_effort", "low")
             put("max_tokens", 4096)
             put("stream", false)
             putJsonArray("messages") {
@@ -286,9 +288,13 @@ class MetaEmberProvider(
         if (k.isBlank()) return ProviderResult(error = ProviderError.MissingCredentials())
         val valErr = ProviderRequestValidator.validateGeneration(requestData, capabilities)
         if (valErr != null) return ProviderResult(error = ProviderError.UnsupportedCapability())
-        val prompt = com.threedphotos.app.core.prompts.PromptAssembler.assembleCreateAssetPrompt(requestData.target)
+        val basePrompt = com.threedphotos.app.core.prompts.PromptAssembler.assembleCreateAssetPrompt(requestData.target)
+        val analysisCtx = if (requestData.analysis != null) {
+            " Reference analysis: objectLabel=" + requestData.analysis!!.objectLabel + ", summary=" + requestData.analysis!!.summary + ", visibleSides=" + requestData.analysis!!.visibleSides.joinToString(",")
+        } else { "" }
+        val prompt = basePrompt + analysisCtx + " Return ONLY a single JSON object {\"title\":\"...\",\"summary\":\"...\",\"approximations\":[\"...\"],\"code\":\"function createAsset(THREE) { ... }\"} with clean Three.js geometry (no fetch, no eval, no external URLs)."
         val contentArray = buildJsonArray {
-            add(buildJsonObject { put("type", "text"); put("text", prompt + " Return JSON with title, summary, approximations, code where code is function createAsset(THREE) { ... }") })
+            add(buildJsonObject { put("type", "text"); put("text", prompt) })
             for (b64 in requestData.imageBase64List) {
                 add(buildJsonObject {
                     put("type", "image_url")
@@ -299,7 +305,8 @@ class MetaEmberProvider(
         val payload = buildJsonObject {
             put("model", MetaEmberConstants.MODEL_ID)
             put("temperature", 0.4)
-            put("max_tokens", 12288)
+            put("reasoning_effort", "medium")
+            put("max_tokens", 32768)
             put("stream", false)
             putJsonArray("messages") {
                 add(buildJsonObject { put("role", "system"); put("content", "You generate Three.js createAsset(THREE) code as JSON envelope.") })
