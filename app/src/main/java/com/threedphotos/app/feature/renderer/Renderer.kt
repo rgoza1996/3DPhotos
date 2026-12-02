@@ -406,6 +406,7 @@ fun ThreeJsSandboxWebView(
     onStats: (BridgeStats)->Unit = {},
     modifier: Modifier = Modifier,
     cameraPreset: String = "front",
+    cameraCommandNonce: Int = 0,
     backgroundDark: Boolean = true,
     exportTrigger: String? = null,
     onGlbExported: (ByteArray)->Unit = {},
@@ -472,7 +473,7 @@ fun ThreeJsSandboxWebView(
             try { replyProxy?.postMessage(buildJsonObject { put("type", "loadAsset"); put("code", code); put("requestSeq", requestSeq) }.toString()) } catch (_: Exception) {}
         }
     }
-    LaunchedEffect(cameraPreset, replyProxy, loaded) {
+    LaunchedEffect(cameraPreset, cameraCommandNonce, replyProxy, loaded) {
         if (loaded && replyProxy != null) {
             val preset = if (cameraPreset.equals("reset", true)) null else cameraPreset.lowercase()
             try {

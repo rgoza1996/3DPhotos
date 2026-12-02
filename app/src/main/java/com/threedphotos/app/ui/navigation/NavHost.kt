@@ -44,6 +44,14 @@ object AppDestinations {
     val FULLSCREEN_ROUTES = setOf(AppDestination.AgentStudio.route, AppDestination.Preview.route, AppDestination.AssetDetail.route)
 }
 
+/**
+ * Pop up to the start destination (inclusive = false) and navigate to [route].
+ * When [route] is Home, restoreState is disabled so tapping Home while on
+ * Presets (or returning from Settings after visiting Presets) actually returns
+ * to Home instead of restoring the Presets back stack.
+ */
+fun shouldRestoreStateFor(route: String): Boolean = route != AppDestination.Home.route
+
 @Composable
 fun ThreeDPhotosNavHost(container: AppContainer? = null) {
     val nav = rememberNavController()
@@ -58,10 +66,14 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
                         NavigationBarItem(
                             selected = currentRoute == dest.route,
                             onClick = {
-                                nav.navigate(dest.route) {
-                                    popUpTo(nav.graph.findStartDestination().id) { saveState = true }
-                                    launchSingleTop = true
-                                    restoreState = true
+                                if (dest == AppDestination.Home) {
+                                    nav.popBackStack(AppDestination.Home.route, inclusive = false)
+                                } else {
+                                    nav.navigate(dest.route) {
+                                        popUpTo(nav.graph.findStartDestination().id) { saveState = true }
+                                        launchSingleTop = true
+                                        restoreState = true
+                                    }
                                 }
                             },
                             label = { Text(dest.label) },
@@ -85,7 +97,7 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
         NavHost(navController = nav, startDestination = AppDestinations.START, modifier = Modifier.padding(padding)) {
             composable(AppDestination.Home.route) { HomeScreen(onSnap = { nav.navigate(AppDestination.Snap.route) }, onPro = { nav.navigate(AppDestination.Pro.route) }, onPresets = { nav.navigate(AppDestination.Presets.route) }, onAssets = { nav.navigate(AppDestination.Assets.route) }, container = container) }
             composable(AppDestination.Snap.route) {
-                val vm = remember { container?.createSnapViewModel() }
+                val vm = remember { container?.getOrCreateSnapViewModel() }
                 if (vm != null) SnapScreen(
                     vm,
                     jobCoordinator = container?.generationJobCoordinator,
@@ -98,9 +110,11 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
                 ) else Text("Snap")
             }
             composable(AppDestination.Pro.route) {
-                val vm = remember { container?.createProVideoViewModel() }
+                val vm = remember { container?.getOrCreateProVideoViewModel() }
+                val proInitialStyle = remember { try { container?.presetRepository?.active()?.baseStyleId } catch (_: Exception) { com.threedphotos.app.core.model.ArtStyleId.LOW_POLY } }
                 if (vm != null) ProVideoScreen(
                     vm,
+                    initialStyle = proInitialStyle ?: com.threedphotos.app.core.model.ArtStyleId.LOW_POLY,
                     jobCoordinator = container?.generationJobCoordinator,
                     onPreview = { nav.navigate("preview/" + it) },
                     onBuildAgent = { images, styleLabel, userGoal, styleId, captureMode ->
@@ -111,15 +125,15 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
                 ) else Text("Pro")
             }
             composable(AppDestination.Assets.route) {
-                val vm = remember { container?.createAssetLibraryViewModel() }
+                val vm = remember { container?.getOrCreateAssetLibraryViewModel() }
                 if (vm != null) AssetLibraryScreen(vm, onAssetClick = { nav.navigate("asset_detail/$it") }) else Text("Assets")
             }
             composable(AppDestination.Presets.route) {
-                val vm = remember { container?.createPresetsViewModel() }
-                if (vm != null) PresetsScreen(vm) else Text("Presets")
+                val vm = remember { container?.getOrCreatePresetsViewModel() }
+                if (vm != null) PresetsScreen(vm, onBack = { nav.popBackStack() }) else Text("Presets")
             }
             composable(AppDestination.Settings.route) {
-                val vm = remember { container?.createSettingsViewModel() }
+                val vm = remember { container?.getOrCreateSettingsViewModel() }
                 if (vm != null) SettingsScreen(vm) else Text("Settings")
             }
             /** Legacy preview route kept compiling; prefer Agent Studio for new flows. */
@@ -160,8 +174,7 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
                             val sessionId = java.util.UUID.randomUUID().toString()
                             container?.stashAgentLaunch(sessionId, b64, record.styleId.name, null, record.styleId, record.captureMode, assetCode, record.title, record.summary, record.approximations)
                             nav.navigate("agent_studio/" + sessionId)
-                        },
-                        onExport = {}
+                        }
                     )
                 } else {
                     Text("Asset not found: " + assetId)
@@ -169,11 +182,19 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
             }
             composable(AppDestination.AgentStudio.route) { backStackEntry ->
                 val sessionId = backStackEntry.arguments?.getString("sessionId") ?: ""
-                val data = remember(sessionId) { container?.consumeAgentLaunch(sessionId) }
+                val data = remember(sessionId) { container?.peekAgentLaunch(sessionId) ?: container?.consumeAgentLaunch(sessionId) }
                 if (data != null && container != null) {
-                    val viewModel = remember(sessionId, data) { container.createAgentViewModel(sessionId, data.images, data.styleLabel) }
+                    val viewModel = remember(sessionId, data) { container.getOrCreateAgentViewModel(sessionId, data.images, data.styleLabel) }
                     androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.controller.start(sessionId, data.images, data.styleLabel, data.userGoal, data.styleId, data.captureMode, data.initialCode, data.initialTitle, data.initialSummary, data.initialApproximations) }
-                    com.threedphotos.app.feature.agent.AgentStudioScreen(viewModel, bridge = viewModel.bridge, onBack = { nav.popBackStack() })
+                    com.threedphotos.app.feature.agent.AgentStudioScreen(
+                        viewModel,
+                        bridge = viewModel.bridge,
+                        onBack = {
+                            viewModel.controller.cancel()
+                            container.releaseAgentViewModel(sessionId)
+                            nav.popBackStack()
+                        }
+                    )
                 } else {
                     Text("No agent launch data for session " + sessionId)
                 }

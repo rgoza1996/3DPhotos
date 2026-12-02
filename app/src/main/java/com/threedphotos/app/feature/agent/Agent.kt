@@ -120,6 +120,9 @@ class AgentSessionController(
     private var pendingQuestion: CompletableDeferred<AskReply>? = null
     private var chosenStyle: ArtStyleId = ArtStyleId.LOW_POLY
     private var chosenCaptureMode: CaptureMode = CaptureMode.SNAP_PHOTO
+    private var savedAssetId: String? = null
+    private var traceStepCounter: Int = 0
+    private var pendingReferenceImages: List<String> = emptyList()
     private val steeringLock = Any()
     private val pendingSteeringQueue = mutableListOf<QueuedSteering>()
 
@@ -131,12 +134,31 @@ class AgentSessionController(
         chosenCaptureMode = captureMode
         projectId = UUID.randomUUID().toString()
         finalized = false
+        savedAssetId = null
+        traceStepCounter = 0
+        pendingReferenceImages = referenceImagesBase64
         synchronized(steeringLock) { pendingSteeringQueue.clear() }
         chatMessages.clear()
         chatMessages.add(AgentChatTurn(role = "system", text = AgentToolSchemas.SYSTEM_PROMPT))
         val goalText = userGoal?.takeIf { it.isNotBlank() } ?: "Create a 3D model from the reference images."
-        chatMessages.add(AgentChatTurn(role = "user", text = goalText + if (styleLabel.isNotBlank()) " Style: $styleLabel." else "", imagesBase64 = referenceImagesBase64))
         val seeded = initialCode?.takeIf { it.isNotBlank() }
+        // Refine sessions: include the existing asset context + Three.js code so
+        // Ember actually sees what it is refining.
+        val initialUserText = if (seeded != null) {
+            buildString {
+                append("Refine this existing 3D asset")
+                if (initialTitle.isNotBlank()) append(" ('$initialTitle')")
+                append(".")
+                if (initialSummary.isNotBlank()) append(" Summary: $initialSummary")
+                append("\nCurrent Three.js code:\n```js\n")
+                append(seeded)
+                append("\n```\nInspect or improve it based on the reference image(s) and user goal: ")
+                append(goalText)
+            }
+        } else {
+            goalText + if (styleLabel.isNotBlank()) " Style: $styleLabel." else ""
+        }
+        chatMessages.add(AgentChatTurn(role = "user", text = initialUserText, imagesBase64 = referenceImagesBase64))
         _state.value = AgentSessionState(
             phase = AgentPhase.Running(0, maxSteps, "Starting"),
             currentCodeJs = seeded,
@@ -145,7 +167,14 @@ class AgentSessionController(
             currentApproximations = if (seeded != null) initialApproximations else emptyList(),
             messages = listOf(AgentChatMessage(role = "user", text = goalText, imagesBase64 = referenceImagesBase64))
         )
-        runJob = scope.launch { runLoop(maxSteps) }
+        runJob = scope.launch {
+            // Load the seeded asset into the sandbox immediately so the existing
+            // model is visible upon entering Refine (viewport + bridge state).
+            if (seeded != null) {
+                try { bridge.loadAndInspect(seeded) } catch (_: Exception) {}
+            }
+            runLoop(maxSteps)
+        }
     }
 
     fun cancel() {
@@ -227,7 +256,7 @@ class AgentSessionController(
                 _state.update {
                     it.copy(
                         phase = AgentPhase.Failed(message),
-                        trace = it.trace + AgentTraceEntry(step = step, toolName = "chat", summary = message.take(120), error = message)
+                        trace = it.trace + AgentTraceEntry(step = ++traceStepCounter, toolName = "chat", summary = message.take(120), error = message)
                     )
                 }
                 return
@@ -273,7 +302,7 @@ class AgentSessionController(
         val cost = MetaUsageCalculator.costUsd(promptDelta, completionDelta)
         fun trace(toolName: String, summary: String, thumbnails: List<String> = emptyList(), error: String? = null, meshCount: Int? = null, triangleCount: Int? = null) {
             _state.update {
-                it.copy(trace = it.trace + AgentTraceEntry(step = step, toolName = toolName, summary = summary.take(120), thumbnailBase64 = thumbnails, promptTokens = promptDelta, completionTokens = completionDelta, costUsd = cost, error = error, meshCount = meshCount, triangleCount = triangleCount))
+                it.copy(trace = it.trace + AgentTraceEntry(step = ++traceStepCounter, toolName = toolName, summary = summary.take(120), thumbnailBase64 = thumbnails, promptTokens = promptDelta, completionTokens = completionDelta, costUsd = cost, error = error, meshCount = meshCount, triangleCount = triangleCount))
             }
         }
         fun toolResult(name: String, resultJson: String) {
@@ -409,10 +438,21 @@ class AgentSessionController(
         val title = titleArg?.takeIf { it.isNotBlank() } ?: snapshot.currentTitle.ifBlank { "Untitled" }
         val summary = summaryArg?.takeIf { it.isNotBlank() } ?: snapshot.currentSummary
         val approximations = approximationsArg.ifEmpty { snapshot.currentApproximations }
-        val assetId = UUID.randomUUID().toString()
+        // Update-in-place on subsequent finalize calls within the same session so
+        // follow-up tweaks don't clutter Saved Assets with duplicate titles.
+        val assetId = savedAssetId ?: UUID.randomUUID().toString()
         return try {
             val now = System.currentTimeMillis()
             mediaFileStore.atomicWrite(File(mediaFileStore.outputDir(pid, assetId), "asset.js"), code.toByteArray(Charsets.UTF_8))
+            // Persist the first reference photo so later Refine runs find it at
+            // File(mediaDir(pid), "photo_upload.jpg") (NavHost reads this path).
+            val refB64 = pendingReferenceImages.firstOrNull { it.isNotBlank() }
+            if (refB64 != null) {
+                try {
+                    val bin = java.util.Base64.getDecoder().decode(refB64)
+                    mediaFileStore.atomicWrite(File(mediaFileStore.mediaDir(pid), "photo_upload.jpg"), bin)
+                } catch (_: Exception) {}
+            }
             val projFile = File(mediaFileStore.projectDir(pid), "project.json")
             if (!projFile.exists()) projFile.writeText("{}")
             projectRepository.upsertProject(CaptureProject(projectId = pid, captureMode = chosenCaptureMode, projectJsonPath = "project.json", createdAtEpochMs = now, updatedAtEpochMs = now))
@@ -438,7 +478,12 @@ class AgentSessionController(
                 createdAtEpochMs = now,
                 updatedAtEpochMs = now
             )
-            projectRepository.insertAsset(record)
+            if (savedAssetId != null) {
+                projectRepository.updateAsset(record)
+            } else {
+                projectRepository.insertAsset(record)
+            }
+            savedAssetId = assetId
             finalized = true
             buildJsonObject { put("ok", true); put("assetId", assetId); put("projectId", pid) }.toString()
         } catch (e: Exception) {

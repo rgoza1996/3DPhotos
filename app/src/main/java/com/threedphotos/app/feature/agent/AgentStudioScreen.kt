@@ -1,18 +1,23 @@
 package com.threedphotos.app.feature.agent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material3.*
@@ -20,22 +25,102 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.threedphotos.app.feature.renderer.ThreeJsSandboxWebView
 import com.threedphotos.app.feature.renderer.WebViewSandboxBridge
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.text.NumberFormat
+
+private val DarkPillContainer = Color(0xD9161B22)
+private val DarkPillText = Color(0xFFF1F5F9)
+
+private fun readableToolLabel(toolName: String): String = when (toolName) {
+    "render_and_inspect_3d" -> "Render & Inspect"
+    "verify_glb_export" -> "Verify GLB"
+    "finalize_asset" -> "Finalize Asset"
+    "ask_user" -> "Ask User"
+    else -> toolName
+}
+
+private fun readableAngleLabel(angle: String): String = when (angle.lowercase()) {
+    "front" -> "Front"
+    "three_quarter" -> "3/4"
+    "side" -> "Side"
+    "top" -> "Top"
+    else -> angle
+}
+
+private fun formatThousands(n: Int): String {
+    return try { NumberFormat.getIntegerInstance().format(n) } catch (_: Exception) { n.toString() }
+}
+
+private fun formatGlbBytes(bytes: Int?): String {
+    if (bytes == null) return "GLB Not Verified"
+    return try {
+        val kb = String.format("%.0f KB", bytes / 1024.0)
+        "GLB Verified · " + kb
+    } catch (_: Exception) { "GLB Verified" }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DarkPillChip(selected: Boolean, onClick: () -> Unit, label: String) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.border(
+            0.5.dp,
+            if (selected) MaterialTheme.colorScheme.primary else DarkPillText.copy(alpha = 0.25f),
+            RoundedCornerShape(16.dp)
+        ),
+        shape = RoundedCornerShape(16.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else DarkPillContainer,
+        tonalElevation = 4.dp
+    ) {
+        Text(
+            label,
+            color = DarkPillText,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DarkPillAction(onClick: () -> Unit, label: String) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.border(0.5.dp, DarkPillText.copy(alpha = 0.25f), RoundedCornerShape(16.dp)),
+        shape = RoundedCornerShape(16.dp),
+        color = DarkPillContainer,
+        tonalElevation = 4.dp
+    ) {
+        Text(
+            label,
+            color = DarkPillText,
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        )
+    }
+}
 
 @Composable
 fun AgentStudioScreen(viewModel: AgentViewModel, bridge: WebViewSandboxBridge? = null, onBack: () -> Unit = {}) {
     val state by viewModel.state.collectAsState()
     var cameraPreset by remember { mutableStateOf("three_quarter") }
+    var cameraCommandNonce by remember { mutableStateOf(0) }
     var backgroundDark by remember { mutableStateOf(true) }
     var exportTrigger by remember { mutableStateOf<String?>(null) }
     var selectedTab by remember { mutableIntStateOf(0) }
+    var showLeaveDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val phaseText = when (val p = state.phase) {
         is AgentPhase.Running -> p.statusLabel
@@ -45,18 +130,34 @@ fun AgentStudioScreen(viewModel: AgentViewModel, bridge: WebViewSandboxBridge? =
         is AgentPhase.Failed -> p.message
         is AgentPhase.Idle -> "Idle"
     }
-    Column(modifier = Modifier.fillMaxSize()) {
+    val requestLeave: () -> Unit = {
+        if (state.phase is AgentPhase.Running) showLeaveDialog = true else onBack()
+    }
+    BackHandler { requestLeave() }
+    if (showLeaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showLeaveDialog = false },
+            title = { Text("Stop build and leave?") },
+            text = { Text("Ember is still working. Leaving will cancel the current build loop.") },
+            confirmButton = {
+                TextButton(onClick = { showLeaveDialog = false; viewModel.controller.cancel(); onBack() }) { Text("Stop & Leave") }
+            },
+            dismissButton = { TextButton(onClick = { showLeaveDialog = false }) { Text("Stay") } }
+        )
+    }
+    Column(modifier = Modifier.fillMaxSize().imePadding()) {
         Row(modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+            IconButton(onClick = { requestLeave() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
             Text("Ember 3D Studio", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
             AssistChip(onClick = {}, label = { Text("$" + String.format("%.4f", state.estimatedCostUsd)) })
-            TextButton(onClick = { backgroundDark = !backgroundDark }) { Icon(if (backgroundDark) Icons.Default.DarkMode else Icons.Default.LightMode, contentDescription = "Toggle theme") }
+            IconButton(onClick = { backgroundDark = !backgroundDark }) { Icon(if (backgroundDark) Icons.Default.DarkMode else Icons.Default.LightMode, contentDescription = "Toggle theme") }
         }
         Box(modifier = Modifier.weight(0.56f).fillMaxWidth()) {
             ThreeJsSandboxWebView(
                 code = state.currentCodeJs ?: "",
                 bridge = bridge,
                 cameraPreset = cameraPreset,
+                cameraCommandNonce = cameraCommandNonce,
                 backgroundDark = backgroundDark,
                 exportTrigger = exportTrigger,
                 onStats = {},
@@ -79,14 +180,32 @@ fun AgentStudioScreen(viewModel: AgentViewModel, bridge: WebViewSandboxBridge? =
             )
             Row(modifier = Modifier.align(Alignment.TopStart).padding(8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 listOf("3/4" to "three_quarter", "Front" to "front", "Side" to "side", "Top" to "top", "Reset" to "reset").forEach { (label, preset) ->
-                    FilterChip(selected = cameraPreset == preset, onClick = { cameraPreset = preset }, label = { Text(label) })
+                    DarkPillChip(
+                        selected = cameraPreset == preset,
+                        onClick = { cameraPreset = preset; cameraCommandNonce++ },
+                        label = label
+                    )
                 }
             }
             Row(modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AssistChip(onClick = {}, label = { Text(phaseText) })
+                Surface(
+                    modifier = Modifier.weight(1f, fill = false),
+                    shape = RoundedCornerShape(16.dp),
+                    color = DarkPillContainer,
+                    tonalElevation = 4.dp
+                ) {
+                    Text(
+                        phaseText,
+                        color = DarkPillText,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
                 if (state.phase is AgentPhase.Running) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    TextButton(onClick = { viewModel.controller.cancel() }) { Text("Stop") }
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = DarkPillText)
+                    DarkPillAction(onClick = { viewModel.controller.cancel() }, label = "Stop")
                 }
                 if (state.currentCodeJs != null) {
                     Button(onClick = { exportTrigger = "export_" + System.currentTimeMillis() }) { Text("Export GLB") }
@@ -97,7 +216,7 @@ fun AgentStudioScreen(viewModel: AgentViewModel, bridge: WebViewSandboxBridge? =
             Column(modifier = Modifier.fillMaxSize()) {
                 PrimaryTabRow(selectedTabIndex = selectedTab) {
                     listOf("Agent", "Trace", "Details").forEachIndexed { i, label ->
-                        Tab(selected = selectedTab == i, onClick = { selectedTab = i }) { Text(label) }
+                        Tab(selected = selectedTab == i, onClick = { selectedTab = i }, text = { Text(label) })
                     }
                 }
                 when (selectedTab) {
@@ -130,9 +249,9 @@ private fun AgentChatTab(state: AgentSessionState, controller: AgentSessionContr
         }
     }
     val placeholder = when (state.phase) {
-        is AgentPhase.Running -> "Steer or queue a note while building..."
-        is AgentPhase.WaitingForUser -> "Reply to Ember..."
-        else -> "Ask about the model or request changes..."
+        is AgentPhase.Running -> "Steer while building…"
+        is AgentPhase.WaitingForUser -> "Reply to Ember…"
+        else -> "Ask or request a tweak…"
     }
     Column(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         LazyColumn(state = listState, modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -153,7 +272,7 @@ private fun AgentChatTab(state: AgentSessionState, controller: AgentSessionContr
                 item {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp))
-                        Text((state.phase as AgentPhase.Running).statusLabel, style = MaterialTheme.typography.labelSmall)
+                        Text("Ember is working…", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -161,45 +280,104 @@ private fun AgentChatTab(state: AgentSessionState, controller: AgentSessionContr
         if (state.phase is AgentPhase.WaitingForUser) {
             AssistChip(onClick = { controller.skipUserQuestion() }, label = { Text("Proceed as-is") })
         }
+        if (attachedBase64 != null) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                AssistChip(
+                    onClick = { attachedBase64 = null },
+                    label = { Text("Photo attached for next reply") },
+                    trailingIcon = { Icon(Icons.Default.Close, contentDescription = "Remove photo attachment") }
+                )
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(value = input, onValueChange = { input = it }, modifier = Modifier.weight(1f), placeholder = { Text(placeholder) }, singleLine = true)
+            OutlinedTextField(value = input, onValueChange = { input = it }, modifier = Modifier.weight(1f), placeholder = { Text(placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) }, maxLines = 3)
             IconButton(onClick = { galleryLauncher.launch("image/*") }) { Icon(Icons.Default.AttachFile, contentDescription = "Attach photo") }
             IconButton(
                 onClick = {
+                    if (input.isBlank() && attachedBase64 == null) return@IconButton
+                    val text = if (input.isNotBlank()) input else "Reference photo attached."
                     val images = attachedBase64?.let { listOf(it) } ?: emptyList()
-                    if (input.isNotBlank()) controller.sendUserMessage(input, images)
+                    controller.sendUserMessage(text, images)
                     input = ""; attachedBase64 = null
                 },
-                enabled = input.isNotBlank()
+                enabled = input.isNotBlank() || attachedBase64 != null
             ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send") }
         }
-        if (attachedBase64 != null) Text("Photo attached for next reply", style = MaterialTheme.typography.labelSmall)
     }
 }
 
 @Composable
 private fun AgentTraceTab(state: AgentSessionState) {
+    var previewBase64 by remember { mutableStateOf<String?>(null) }
+    var previewLabel by remember { mutableStateOf("") }
+    if (previewBase64 != null) {
+        val bitmap = remember(previewBase64) { decodeBase64Bitmap(previewBase64 ?: "") }
+        AlertDialog(
+            onDismissRequest = { previewBase64 = null },
+            title = { Text(previewLabel.ifBlank { "Snapshot preview" }) },
+            text = {
+                if (bitmap != null) {
+                    Image(bitmap = bitmap.asImageBitmap(), contentDescription = previewLabel, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)), contentScale = ContentScale.Crop)
+                } else {
+                    Text("Preview unavailable")
+                }
+            },
+            confirmButton = { TextButton(onClick = { previewBase64 = null }) { Text("Close") } }
+        )
+    }
+    if (state.trace.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+            Text("No steps recorded yet…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        return
+    }
+    val angleLabels = listOf("Front", "3/4", "Side", "Top")
     LazyColumn(modifier = Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items(state.trace) { entry ->
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         AssistChip(onClick = {}, label = { Text("Step ${entry.step}") })
-                        Text(entry.toolName, style = MaterialTheme.typography.titleSmall)
+                        Text(readableToolLabel(entry.toolName), style = MaterialTheme.typography.titleSmall)
                     }
-                    Text(entry.summary, style = MaterialTheme.typography.bodySmall)
+                    val summary = entry.summary
+                        .replace(Regex("""meshes=\d+ tris=\d+"""), "")
+                        .replace(Regex("""\s{2,}"""), " ")
+                        .trim()
+                    if (summary.isNotBlank()) {
+                        Text(summary, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (entry.meshCount != null && entry.triangleCount != null) {
+                        Text(
+                            formatThousands(entry.meshCount) + " meshes · " + formatThousands(entry.triangleCount) + " tris",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     if (entry.thumbnailBase64.isNotEmpty()) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            entry.thumbnailBase64.take(4).forEach { b64 ->
+                            entry.thumbnailBase64.take(4).forEachIndexed { idx, b64 ->
                                 val bitmap = remember(b64) { decodeBase64Bitmap(b64) }
                                 if (bitmap != null) {
-                                    Image(bitmap = bitmap.asImageBitmap(), contentDescription = null, modifier = Modifier.size(64.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
+                                    val angle = angleLabels.getOrElse(idx) { "View " + (idx + 1) }
+                                    Column(
+                                        modifier = Modifier
+                                            .width(72.dp)
+                                            .clickable { previewBase64 = b64; previewLabel = angle },
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Image(bitmap = bitmap.asImageBitmap(), contentDescription = angle + " inspection snapshot", modifier = Modifier.size(72.dp).clip(RoundedCornerShape(8.dp)), contentScale = ContentScale.Crop)
+                                        Text(angle, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
                             }
                         }
                     }
-                    val statsLine = if (entry.meshCount != null && entry.triangleCount != null) "meshes=${entry.meshCount} tris=${entry.triangleCount} · " else ""
-                    Text(statsLine + "tokens ${entry.promptTokens}+${entry.completionTokens} · USD " + String.format("$%.4f", entry.costUsd), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "tokens " + formatThousands(entry.promptTokens) + "+" + formatThousands(entry.completionTokens) + " · $" + String.format("%.4f", entry.costUsd),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     if (entry.error != null) Text("Error: ${entry.error}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                 }
             }
@@ -220,8 +398,18 @@ private fun AgentDetailsTab(state: AgentSessionState) {
                 }
                 HorizontalDivider()
                 Text("Meta Muse Ember · muse-ember-1.0", style = MaterialTheme.typography.labelMedium)
-                Text("GLB verified=${state.glbVerified} bytes=${state.glbByteLength ?: "-"}", style = MaterialTheme.typography.labelSmall)
-                Text("tokens ${state.totalPromptTokens}+${state.totalCompletionTokens} · cost " + String.format("$%.4f", state.estimatedCostUsd), style = MaterialTheme.typography.labelSmall)
+                val stats = state.currentStats
+                if (stats != null) {
+                    Text(
+                        formatThousands(stats.meshCount) + " meshes · " + formatThousands(stats.triangleCount) + " tris",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                Text(formatGlbBytes(state.glbByteLength), style = MaterialTheme.typography.labelSmall)
+                Text(
+                    "tokens " + formatThousands(state.totalPromptTokens) + "+" + formatThousands(state.totalCompletionTokens) + " · cost $" + String.format("%.4f", state.estimatedCostUsd),
+                    style = MaterialTheme.typography.labelSmall
+                )
                 Text("This is an artistic approximation, not a biometric or engineering replica.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }

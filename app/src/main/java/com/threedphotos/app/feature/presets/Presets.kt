@@ -4,8 +4,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -24,6 +27,13 @@ class PresetsViewModel(private val repo: PresetRepository) : ViewModel() {
     fun save(p: StylePreset) { repo.save(p); refresh() }
     fun delete(id: String) { try { repo.delete(id) } catch (_: IllegalArgumentException) {}; refresh() }
     fun setActive(id: String) { repo.setActive(id); refresh() }
+}
+
+private fun presetDescription(p: StylePreset): String = when (p.baseStyleId) {
+    ArtStyleId.LOW_POLY -> BuiltInArtStyles.displayName(p.baseStyleId) + " · clean faceted geometry"
+    ArtStyleId.PIXELATED -> BuiltInArtStyles.displayName(p.baseStyleId) + " · chunky pixel surface"
+    ArtStyleId.VOXEL -> BuiltInArtStyles.displayName(p.baseStyleId) + " · blocky cubic detail"
+    ArtStyleId.IMPRESSIONISTIC -> BuiltInArtStyles.displayName(p.baseStyleId) + " · painterly expressive shapes"
 }
 
 @Composable
@@ -56,26 +66,43 @@ fun GenerationSettingsSheet(settings: GenerationSettings, onSave: (GenerationSet
     }
 }
 @Composable
-fun PresetsScreen(vm: PresetsViewModel, modifier: Modifier = Modifier) {
+fun PresetsScreen(vm: PresetsViewModel, modifier: Modifier = Modifier, onBack: () -> Unit = {}) {
     val pres by vm.presets.collectAsState()
     val active by vm.activeId.collectAsState()
-    Column(modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Style Presets", style = MaterialTheme.typography.headlineSmall)
-    }
-    if (pres.isEmpty()) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
-            Text("No presets yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Column(modifier = modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+            Text("Style Presets", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
         }
-    } else {
-        LazyColumn(modifier = modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(pres) { p ->
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(p.name, style = MaterialTheme.typography.titleSmall)
-                            Text(p.id + " · " + p.baseStyleId.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (pres.isEmpty()) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text("No presets yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(pres) { p ->
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Row(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(p.name, style = MaterialTheme.typography.titleSmall)
+                                Text(presetDescription(p), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            if (p.id == active) {
+                                Box(
+                                    modifier = Modifier.widthIn(min = 88.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    AssistChip(onClick = {}, label = { Text("Active") })
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier.widthIn(min = 88.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    OutlinedButton(onClick = { vm.setActive(p.id) }, modifier = Modifier.widthIn(min = 88.dp)) { Text("Activate") }
+                                }
+                            }
                         }
-                        if (p.id == active) AssistChip(onClick = {}, label = { Text("Active") }) else OutlinedButton(onClick = { vm.setActive(p.id) }) { Text("Activate") }
                     }
                 }
             }

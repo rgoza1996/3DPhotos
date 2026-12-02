@@ -144,6 +144,7 @@ private val jsonCfg = Json { ignoreUnknownKeys = true; encodeDefaults = true; ex
 interface ProjectIndex {
     fun upsertProject(p: CaptureProject)
     fun insertAsset(r: SavedAssetRecord)
+    fun updateAsset(r: SavedAssetRecord)
     fun listAssets(): List<SavedAssetRecord>
     fun deleteAsset(assetId: String)
     fun getAsset(assetId: String): SavedAssetRecord?
@@ -210,6 +211,33 @@ class SqliteProjectIndex(private val helper: ProjectDatabaseHelper) : ProjectInd
             db.insertOrThrow("assets", null, cv)
         }
     }
+    override fun updateAsset(r: SavedAssetRecord) {
+        helper.writableDatabase.use { db ->
+            val cv = ContentValues().apply {
+                put("title", r.title)
+                put("summary", r.summary)
+                put("styleId", r.styleId.name)
+                put("captureMode", r.captureMode.name)
+                put("settingsJson", jsonCfg.encodeToString(GenerationSettings.serializer(), r.settings))
+                put("approximationsJson", jsonCfg.encodeToString(ListSerializer(String.serializer()), r.approximations))
+                put("providerId", r.providerId)
+                put("modelId", r.modelId)
+                put("generatedAtEpochMs", r.generatedAtEpochMs)
+                put("mediaDispatchNote", r.mediaDispatchNote)
+                if (r.promptTokens != null) put("promptTokens", r.promptTokens)
+                if (r.completionTokens != null) put("completionTokens", r.completionTokens)
+                if (r.totalTokens != null) put("totalTokens", r.totalTokens)
+                put("meshCount", r.meshCount)
+                put("triangleCount", r.triangleCount)
+                if (r.boundingSize != null) put("boundingSize", r.boundingSize.joinToString(",") { it.toString() })
+                put("previewImagePath", r.previewImagePath)
+                put("glbPath", r.glbPath)
+                put("assetCodePath", r.assetCodePath)
+                put("updatedAtEpochMs", System.currentTimeMillis())
+            }
+            db.update("assets", cv, "assetId=?", arrayOf(r.assetId))
+        }
+    }
     override fun listAssets(): List<SavedAssetRecord> {
         val out = mutableListOf<SavedAssetRecord>()
         helper.readableDatabase.use { db ->
@@ -240,6 +268,11 @@ class FileBackedProjectIndex(private val filesDir: File) : ProjectIndex {
         dir.mkdirs()
         File(dir, "asset_meta.json").writeText(json.encodeToString(SavedAssetRecord.serializer(), r))
     }
+    override fun updateAsset(r: SavedAssetRecord) {
+        val dir = File(filesDir, "projects/" + r.projectId + "/outputs/" + r.assetId)
+        dir.mkdirs()
+        File(dir, "asset_meta.json").writeText(json.encodeToString(SavedAssetRecord.serializer(), r))
+    }
     override fun listAssets(): List<SavedAssetRecord> {
         val root = File(filesDir, "projects")
         if (!root.exists()) return emptyList()
@@ -262,6 +295,7 @@ class FileBackedProjectIndex(private val filesDir: File) : ProjectIndex {
 class ProjectRepository(private val index: ProjectIndex, private val mediaStore: MediaFileStore) {
     fun upsertProject(project: CaptureProject) { index.upsertProject(project) }
     fun insertAsset(record: SavedAssetRecord) { index.insertAsset(record) }
+    fun updateAsset(record: SavedAssetRecord) { index.updateAsset(record) }
     fun getAsset(assetId: String): SavedAssetRecord? = index.getAsset(assetId)
     fun verifyMediaExists(projectId: String): Boolean {
         val dir = mediaStore.projectDir(projectId)

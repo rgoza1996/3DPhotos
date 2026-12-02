@@ -39,7 +39,7 @@ fillLight.position.set(-4,3,2);
 const rimLight = new THREE.DirectionalLight(0xe0f2fe,1.4);
 rimLight.position.set(0,4,-5);
 lightingRig.add(hemi,keyLight,fillLight,rimLight); scene.add(lightingRig);
-const gridHelper = new THREE.GridHelper(4, 8, 0x444444, 0x222222); scene.add(gridHelper);
+let gridHelper = new THREE.GridHelper(4, 8, 0x444444, 0x222222); scene.add(gridHelper);
 function frameAsset(box){
   const center = box.getCenter(new THREE.Vector3());
   const sphere = box.getBoundingSphere(new THREE.Sphere());
@@ -195,12 +195,30 @@ function captureSnapshots(requestSeq, angles, size){
     renderer.render(scene,camera);
   }
 }
+function isLightHex(hex){
+  try {
+    const c = new THREE.Color(hex);
+    return (0.299*c.r + 0.587*c.g + 0.114*c.b) > 0.6;
+  } catch(_){ return false; }
+}
 function handleMessage(msg){
   if(!msg || typeof msg.type !== 'string') return;
   if(msg.type==='loadAsset') loadAsset(msg.code, msg.requestSeq);
   else if(msg.type==='resetCamera'){ setCameraView('three_quarter'); }
   else if(msg.type==='setCameraView') setCameraView(msg.preset);
-  else if(msg.type==='setBackground'){ scene.background=new THREE.Color(msg.backgroundHex); }
+  else if(msg.type==='setBackground'){
+    scene.background=new THREE.Color(msg.backgroundHex);
+    const light = isLightHex(msg.backgroundHex);
+    const centerColor = light ? 0xCBD5E1 : 0x444444;
+    const gridColor = light ? 0xE2E8F0 : 0x222222;
+    try {
+      scene.remove(gridHelper);
+      gridHelper.geometry.dispose();
+      gridHelper.material.dispose();
+      gridHelper = new THREE.GridHelper(4, 8, centerColor, gridColor);
+      scene.add(gridHelper);
+    } catch(_){}
+  }
   else if(msg.type==='exportGlb') exportGlb(msg.exportId, msg.requestSeq);
   else if(msg.type==='captureSnapshots') captureSnapshots(msg.requestSeq, msg.angles, msg.size);
 }

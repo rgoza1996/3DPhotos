@@ -62,6 +62,8 @@ interface AppContainer {
     val agentBridge: WebViewSandboxBridge
     var pendingAgentRefs: Map<String, AgentLaunchData>
     fun stashAgentLaunch(sessionId: String, images: List<String>, styleLabel: String, userGoal: String? = null, styleId: com.threedphotos.app.core.model.ArtStyleId = com.threedphotos.app.core.model.ArtStyleId.LOW_POLY, captureMode: com.threedphotos.app.core.model.CaptureMode = com.threedphotos.app.core.model.CaptureMode.SNAP_PHOTO, initialCode: String? = null, initialTitle: String = "", initialSummary: String = "", initialApproximations: List<String> = emptyList())
+    /** Non-destructive read; survives configuration changes while the Studio nav entry is live. */
+    fun peekAgentLaunch(sessionId: String): AgentLaunchData?
     fun consumeAgentLaunch(sessionId: String): AgentLaunchData?
     fun createSettingsViewModel(): SettingsViewModel
     fun createPreviewComparisonViewModel(initialOutputs: List<GenerationOutput> = emptyList()): PreviewComparisonViewModel
@@ -70,6 +72,15 @@ interface AppContainer {
     fun createSnapViewModel(): SnapViewModel
     fun createProVideoViewModel(): ProVideoViewModel
     fun createAgentViewModel(sessionId: String, referenceImagesBase64: List<String>, styleLabel: String = ""): AgentViewModel
+    // Retained (configuration-change-safe) factories: return the same VM instance
+    // until explicitly released (Agent Studio) so fold/rotate never wipes state.
+    fun getOrCreateSettingsViewModel(): SettingsViewModel
+    fun getOrCreatePresetsViewModel(): PresetsViewModel
+    fun getOrCreateAssetLibraryViewModel(): AssetLibraryViewModel
+    fun getOrCreateSnapViewModel(): SnapViewModel
+    fun getOrCreateProVideoViewModel(): ProVideoViewModel
+    fun getOrCreateAgentViewModel(sessionId: String, referenceImagesBase64: List<String>, styleLabel: String = ""): AgentViewModel
+    fun releaseAgentViewModel(sessionId: String)
 }
 class DefaultAppContainer(private val context: Context) : AppContainer {
     override val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -89,9 +100,19 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
     override val generationJobCoordinator = GenerationJobCoordinator(emberProvider, mediaFileStore, projectRepository, appScope)
     override val agentBridge = WebViewSandboxBridge()
     override var pendingAgentRefs: Map<String, AgentLaunchData> = emptyMap()
+
+    // Retained VM instances surviving configuration changes (fold/unfold, rotate).
+    private val retainedSettings by lazy { createSettingsViewModel() }
+    private val retainedPresets by lazy { createPresetsViewModel() }
+    private val retainedAssets by lazy { createAssetLibraryViewModel() }
+    private val retainedSnap by lazy { createSnapViewModel() }
+    private val retainedPro by lazy { createProVideoViewModel() }
+    private val retainedAgents: MutableMap<String, AgentViewModel> = mutableMapOf()
+
     override fun stashAgentLaunch(sessionId: String, images: List<String>, styleLabel: String, userGoal: String?, styleId: com.threedphotos.app.core.model.ArtStyleId, captureMode: com.threedphotos.app.core.model.CaptureMode, initialCode: String?, initialTitle: String, initialSummary: String, initialApproximations: List<String>) {
         pendingAgentRefs = pendingAgentRefs.toMutableMap().apply { put(sessionId, AgentLaunchData(images, styleLabel, userGoal, styleId, captureMode, initialCode, initialTitle, initialSummary, initialApproximations)) }
     }
+    override fun peekAgentLaunch(sessionId: String): AgentLaunchData? = pendingAgentRefs[sessionId]
     override fun consumeAgentLaunch(sessionId: String): AgentLaunchData? {
         val data = pendingAgentRefs[sessionId] ?: return null
         pendingAgentRefs = pendingAgentRefs.toMutableMap().apply { remove(sessionId) }
@@ -101,7 +122,7 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
     override fun createPreviewComparisonViewModel(initialOutputs: List<GenerationOutput>) = PreviewComparisonViewModel().apply { setOutputs(initialOutputs) }
     override fun createPresetsViewModel() = PresetsViewModel(presetRepository)
     override fun createAssetLibraryViewModel() = AssetLibraryViewModel(projectRepository)
-    override fun createSnapViewModel() = SnapViewModel(emberProvider, context.applicationContext, ImagePrepHelper(context.applicationContext.filesDir))
+    override fun createSnapViewModel() = SnapViewModel(emberProvider, context.applicationContext, ImagePrepHelper(context.applicationContext.filesDir), initialStyle = try { presetRepository.active().baseStyleId } catch (_: Exception) { com.threedphotos.app.core.model.ArtStyleId.LOW_POLY })
     override fun createProVideoViewModel() = ProVideoViewModel(emberProvider, context.applicationContext, VideoFrameExtractor())
     override fun createAgentViewModel(sessionId: String, referenceImagesBase64: List<String>, styleLabel: String): AgentViewModel {
         val freshBridge = WebViewSandboxBridge()
@@ -114,5 +135,16 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
             scope = appScope
         )
         return AgentViewModel(controller, freshBridge)
+    }
+    override fun getOrCreateSettingsViewModel(): SettingsViewModel = retainedSettings
+    override fun getOrCreatePresetsViewModel(): PresetsViewModel = retainedPresets
+    override fun getOrCreateAssetLibraryViewModel(): AssetLibraryViewModel = retainedAssets
+    override fun getOrCreateSnapViewModel(): SnapViewModel = retainedSnap
+    override fun getOrCreateProVideoViewModel(): ProVideoViewModel = retainedPro
+    override fun getOrCreateAgentViewModel(sessionId: String, referenceImagesBase64: List<String>, styleLabel: String): AgentViewModel {
+        return retainedAgents.getOrPut(sessionId) { createAgentViewModel(sessionId, referenceImagesBase64, styleLabel) }
+    }
+    override fun releaseAgentViewModel(sessionId: String) {
+        retainedAgents.remove(sessionId)
     }
 }

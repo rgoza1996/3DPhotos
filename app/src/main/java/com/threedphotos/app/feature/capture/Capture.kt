@@ -28,6 +28,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.ViewModel
@@ -94,12 +95,13 @@ sealed interface SnapUiState {
 class SnapViewModel(
     private val provider: AiProvider,
     private val context: Context,
-    private val imagePrep: ImagePrepHelper
+    private val imagePrep: ImagePrepHelper,
+    initialStyle: ArtStyleId = ArtStyleId.LOW_POLY
 ) : ViewModel() {
     private val _state = MutableStateFlow<SnapUiState>(SnapUiState.PermissionRequired)
     val state: StateFlow<SnapUiState> = _state
     private var analysisJob: Job? = null
-    private var lastReady = SnapUiState.CameraReady()
+    private var lastReady = SnapUiState.CameraReady(selectedStyle = initialStyle)
     private var currentProjectId: String? = null
     private var currentUploadBase64: String? = null
     fun onPhotoCapturedOrImported(rawBytes: ByteArray) {
@@ -141,7 +143,16 @@ class SnapViewModel(
         try { File(cur.photo.localPath).delete(); File(cur.photo.uploadPath).delete() } catch (_: Exception) {}
         _state.value = lastReady.copy(errorMessage = null)
     }
-    fun onCameraReady() { _state.value = SnapUiState.CameraReady() }
+    fun onCameraReady() {
+        // Preserve previously chosen style (e.g. active preset) across permission resolution.
+        val keepStyle = when (val cur = _state.value) {
+            is SnapUiState.CameraReady -> cur.selectedStyle
+            is SnapUiState.ReviewCapturedPhoto -> cur.selectedStyle
+            else -> lastReady.selectedStyle
+        }
+        lastReady = lastReady.copy(selectedStyle = keepStyle)
+        _state.value = SnapUiState.CameraReady(selectedStyle = keepStyle)
+    }
 }
 
 class ImagePrepHelper(private val filesDir: File) {
@@ -340,16 +351,31 @@ class ProVideoViewModel(private val provider: AiProvider, private val context: C
     fun setRecordingMs(ms: Long) { _state.value = _state.value.copy(recordingMs = ms) }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 fun ProCaptureGuideOverlay(targetMissingView: MissingViewRequest?, recordingMs: Long) {
-    Card {
-        Column {
-            Text("Move slowly and keep the object centered")
-            Text("REC " + (recordingMs/1000) + "s / 30s")
-            LinearProgressIndicator(progress = { (recordingMs/30000f).coerceIn(0f,1f) })
-            val angles = listOf("Front view","Side profile","Rear view","Top-down angle")
-            angles.forEach { Text(it) }
-            if (targetMissingView != null) Text("Capture: " + targetMissingView.targetAngle + " \u00B7 " + targetMissingView.plainLanguagePrompt)
+    val isRecording = recordingMs > 0
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (isRecording) {
+                Text("REC " + (recordingMs / 1000) + "s / 30s", style = MaterialTheme.typography.labelMedium)
+                LinearProgressIndicator(progress = { (recordingMs / 30000f).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+            } else {
+                Text("Walkaround checklist", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Move slowly and keep the object centered", style = MaterialTheme.typography.bodySmall)
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val angles = listOf("Front view", "Side profile", "Rear view", "Top-down angle")
+                angles.forEach { angle ->
+                    Surface(shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                        Text(angle, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), maxLines = 1)
+                    }
+                }
+            }
+            if (targetMissingView != null) Text("Capture: " + targetMissingView.targetAngle + " · " + targetMissingView.plainLanguagePrompt, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -359,14 +385,21 @@ fun MissingViewsReviewCard(views: List<MissingViewRequest>, onCapture: (MissingV
         views.forEach { Card { Column { Text(it.targetAngle); Text(it.plainLanguagePrompt); Text(it.priority.name); Text(it.rationale); Button(onClick = { onCapture(it) }) { Text("Capture Missing Angle") } } } }
     }
 }
+private fun checkCameraPermissionGranted(context: Context): Boolean =
+    androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.CAMERA) ==
+        android.content.pm.PackageManager.PERMISSION_GRANTED
+
 @Composable
 fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.jobs.GenerationJobCoordinator? = null, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}, onBuildAgent: (List<String>, String, String?, ArtStyleId, CaptureMode) -> Unit = { _, _ , _, _, _ -> }) {
-    var hasPermission by remember { mutableStateOf(false) }
+    val snapContext = androidx.compose.ui.platform.LocalContext.current
+    var hasPermission by remember { mutableStateOf(checkCameraPermissionGranted(snapContext)) }
     var flashEnabled by remember { mutableStateOf(false) }
     var needsPhoto by remember { mutableStateOf(false) }
     var goalInput by remember { mutableStateOf("") }
-    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
-    val snapContext = androidx.compose.ui.platform.LocalContext.current
+    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
+        hasPermission = granted
+        if (granted && vm.state.value is SnapUiState.PermissionRequired) vm.onCameraReady()
+    }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
@@ -374,95 +407,133 @@ fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.j
             try { snapContext.contentResolver.openInputStream(uri)?.use { val bytes = it.readBytes(); if (bytes.size <= MAX_IMPORT_BYTES) vm.onPhotoCapturedOrImported(bytes) } } catch (_: Exception) {}
         }
     }
-    androidx.compose.runtime.LaunchedEffect(Unit) { launcher.launch(android.Manifest.permission.CAMERA) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (hasPermission) {
+            if (vm.state.value is SnapUiState.PermissionRequired) vm.onCameraReady()
+        } else {
+            launcher.launch(android.Manifest.permission.CAMERA)
+        }
+    }
     androidx.compose.runtime.LaunchedEffect(flashEnabled, imageCapture) { imageCapture?.flashMode = if (flashEnabled) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF }
     val snapState by vm.state.collectAsState()
     val currentStyle = when (val s = snapState) { is SnapUiState.CameraReady -> s.selectedStyle; is SnapUiState.ReviewCapturedPhoto -> s.selectedStyle; else -> ArtStyleId.LOW_POLY }
-    Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Snap Photo", style = MaterialTheme.typography.headlineSmall)
-        Text("Capture a photo, then build with Ember.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Box(modifier = Modifier.fillMaxWidth().height(300.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))) {
-            if (hasPermission) {
-                AndroidView(factory = { ctx ->
-                    val previewView = PreviewView(ctx).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
-                    val cameraProvider = ProcessCameraProvider.getInstance(ctx)
-                    cameraProvider.addListener({
-                        val provider = cameraProvider.get()
-                        val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-                        val ic = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
-                        imageCapture = ic
-                        provider.unbindAll()
-                        provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, ic)
-                    }, ctx.mainExecutor)
-                    previewView
-                }, modifier = Modifier.fillMaxSize())
-                Row(modifier = Modifier.align(alignment = Alignment.BottomCenter).fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                    FilledTonalButton(onClick = { galleryLauncher.launch("image/*") }) { Text("Gallery") }
-                    Button(onClick = {
-                        val ic = imageCapture
-                        if (ic != null) {
-                            val tmpFile = File(snapContext.cacheDir, "capture_" + System.currentTimeMillis() + ".jpg")
-                            ic.takePicture(androidx.camera.core.ImageCapture.OutputFileOptions.Builder(tmpFile).build(), snapContext.mainExecutor, object : ImageCapture.OnImageSavedCallback {
-                                override fun onImageSaved(output: ImageCapture.OutputFileResults) { try { vm.onPhotoCapturedOrImported(tmpFile.readBytes()) } catch (_: Exception) {} }
-                                override fun onError(exception: ImageCaptureException) {}
-                            })
-                        }
-                    }) { Text("Shutter") }
-                    FilledTonalButton(onClick = { flashEnabled = !flashEnabled }) { Text(if (flashEnabled) "Flash On" else "Flash") }
-                }
-            } else {
-                Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Camera permission needed")
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Grant Camera") }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedButton(onClick = { galleryLauncher.launch("image/*") }) { Text("Use Gallery") }
-                }
-            }
-        }
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                when (val s = snapState) {
-                    is SnapUiState.ReviewCapturedPhoto -> {
-                        Text("Photo captured", style = MaterialTheme.typography.titleSmall)
-                        when (val a = s.analysisState) {
-                            is AnalysisStatus.Analyzing -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { CircularProgressIndicator(Modifier.size(16.dp)); Text("Analyzing…") }
-                            is AnalysisStatus.Ready -> Text(a.result.objectLabel + " — " + a.result.summary, style = MaterialTheme.typography.bodySmall)
-                            is AnalysisStatus.Failed -> Text("Analysis failed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                            is AnalysisStatus.Idle -> Text("Ready to build", style = MaterialTheme.typography.bodySmall)
+    val snapB64 = vm.currentUploadBase64()
+    val isReview = snapState is SnapUiState.ReviewCapturedPhoto
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Snap Photo", style = MaterialTheme.typography.headlineSmall)
+            Text("Capture a photo, then build with Ember.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(modifier = Modifier.fillMaxWidth().height(300.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))) {
+                if (isReview) {
+                    val reviewPhoto = (snapState as SnapUiState.ReviewCapturedPhoto).photo
+                    val bitmap = remember(reviewPhoto.uploadPath) {
+                        try { BitmapFactory.decodeFile(reviewPhoto.uploadPath) } catch (_: Exception) { null }
+                    }
+                    if (bitmap != null) {
+                        androidx.compose.foundation.Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = "Captured photo",
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = androidx.compose.ui.layout.ContentScale.Crop
+                        )
+                    } else {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("Captured photo preview unavailable", style = MaterialTheme.typography.bodySmall)
                         }
                     }
-                    is SnapUiState.CameraReady -> Text("Capture or pick a photo to begin.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    is SnapUiState.PermissionRequired -> Text("Camera permission required.", style = MaterialTheme.typography.bodySmall)
+                    Surface(
+                        onClick = { vm.retakePhoto() },
+                        shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+                        color = androidx.compose.ui.graphics.Color(0xB30D1117),
+                        modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)
+                    ) {
+                        Text("Retake", color = androidx.compose.ui.graphics.Color(0xFFF1F5F9), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                    }
+                } else if (hasPermission) {
+                    AndroidView(factory = { ctx ->
+                        val previewView = PreviewView(ctx).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+                        val cameraProvider = ProcessCameraProvider.getInstance(ctx)
+                        cameraProvider.addListener({
+                            val provider = cameraProvider.get()
+                            val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                            val ic = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
+                            imageCapture = ic
+                            provider.unbindAll()
+                            provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, ic)
+                        }, ctx.mainExecutor)
+                        previewView
+                    }, modifier = Modifier.fillMaxSize())
+                    Row(modifier = Modifier.align(alignment = Alignment.BottomCenter).fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                        FilledTonalButton(onClick = { galleryLauncher.launch("image/*") }) { Text("Gallery") }
+                        Button(onClick = {
+                            val ic = imageCapture
+                            if (ic != null) {
+                                val tmpFile = File(snapContext.cacheDir, "capture_" + System.currentTimeMillis() + ".jpg")
+                                ic.takePicture(androidx.camera.core.ImageCapture.OutputFileOptions.Builder(tmpFile).build(), snapContext.mainExecutor, object : ImageCapture.OnImageSavedCallback {
+                                    override fun onImageSaved(output: ImageCapture.OutputFileResults) { try { vm.onPhotoCapturedOrImported(tmpFile.readBytes()) } catch (_: Exception) {} }
+                                    override fun onError(exception: ImageCaptureException) {}
+                                })
+                            }
+                        }) { Text("Shutter") }
+                        FilledTonalButton(onClick = { flashEnabled = !flashEnabled }) { Text(if (flashEnabled) "Flash On" else "Flash") }
+                    }
+                } else {
+                    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Camera permission needed")
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Grant Camera") }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(onClick = { galleryLauncher.launch("image/*") }) { Text("Use Gallery") }
+                    }
                 }
-                if (needsPhoto) Text("Capture or select a photo first.", color = MaterialTheme.colorScheme.error)
+            }
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    when (val s = snapState) {
+                        is SnapUiState.ReviewCapturedPhoto -> {
+                            Text("Photo captured", style = MaterialTheme.typography.titleSmall)
+                            when (val a = s.analysisState) {
+                                is AnalysisStatus.Analyzing -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { CircularProgressIndicator(Modifier.size(16.dp)); Text("Analyzing…") }
+                                is AnalysisStatus.Ready -> Text(a.result.objectLabel + " — " + a.result.summary, style = MaterialTheme.typography.bodySmall, maxLines = 4, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                is AnalysisStatus.Failed -> Text("Analysis failed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                                is AnalysisStatus.Idle -> Text("Ready to build", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        is SnapUiState.CameraReady -> Text("Capture or pick a photo to begin.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        is SnapUiState.PermissionRequired -> Text("Camera permission required.", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (needsPhoto) Text("Capture or select a photo first.", color = MaterialTheme.colorScheme.error)
+                }
+            }
+            Text("Style", style = MaterialTheme.typography.labelSmall)
+            ArtStyleSelector(selected = currentStyle, onSelect = { vm.updateStyle(it) })
+            OutlinedTextField(value = goalInput, onValueChange = { goalInput = it }, label = { Text("Optional goal or notes") }, placeholder = { Text("e.g. emphasize gold cuff") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = {
+                if (snapB64 == null) { needsPhoto = true; return@Button }
+                needsPhoto = false
+                onBuildAgent(listOf(snapB64), currentStyle.name, goalInput.takeIf { it.isNotBlank() }, currentStyle, CaptureMode.SNAP_PHOTO)
+            }, enabled = snapB64 != null, modifier = Modifier.weight(1f).height(52.dp)) { Text("Build with Ember Agent") }
+            if (isReview) {
+                OutlinedButton(onClick = { vm.retakePhoto() }, modifier = Modifier.height(52.dp)) { Text("Retake") }
             }
         }
-        Text("Style", style = MaterialTheme.typography.labelSmall)
-        ArtStyleSelector(selected = currentStyle, onSelect = { vm.updateStyle(it) })
-        OutlinedTextField(value = goalInput, onValueChange = { goalInput = it }, label = { Text("Optional goal or notes (e.g. emphasize gold cuff)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        val snapB64 = vm.currentUploadBase64()
-        Button(onClick = {
-            if (snapB64 == null) { needsPhoto = true; return@Button }
-            needsPhoto = false
-            onBuildAgent(listOf(snapB64), currentStyle.name, goalInput.takeIf { it.isNotBlank() }, currentStyle, CaptureMode.SNAP_PHOTO)
-        }, enabled = snapB64 != null, modifier = Modifier.fillMaxWidth()) { Text("Build with Ember Agent") }
         if (snapB64 == null) Text("Capture a photo first.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (snapState is SnapUiState.ReviewCapturedPhoto) TextButton(onClick = { vm.retakePhoto() }) { Text("Retake") }
     }
 }
 @Composable
-fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.feature.jobs.GenerationJobCoordinator? = null, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}, onBuildAgent: (List<String>, String, String?, ArtStyleId, CaptureMode) -> Unit = { _, _ , _, _, _ -> }) {
-    var hasPermission by remember { mutableStateOf(false) }
-    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
+fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.feature.jobs.GenerationJobCoordinator? = null, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}, onBuildAgent: (List<String>, String, String?, ArtStyleId, CaptureMode) -> Unit = { _, _ , _, _, _ -> }, initialStyle: ArtStyleId = ArtStyleId.LOW_POLY) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
+    var hasPermission by remember { mutableStateOf(checkCameraPermissionGranted(ctx)) }
+    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
     var recording by remember { mutableStateOf<Recording?>(null) }
     var outFile by remember { mutableStateOf<File?>(null) }
     var elapsedMs by remember { mutableStateOf(0L) }
     var goalInput by remember { mutableStateOf("") }
-    var selectedStyle by remember { mutableStateOf(ArtStyleId.LOW_POLY) }
+    var selectedStyle by remember { mutableStateOf(initialStyle) }
     val state by vm.state.collectAsState()
     val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -482,7 +553,9 @@ fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.f
             } catch (_: Exception) {}
         }
     }
-    androidx.compose.runtime.LaunchedEffect(Unit) { launcher.launch(android.Manifest.permission.CAMERA) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (!hasPermission) launcher.launch(android.Manifest.permission.CAMERA)
+    }
     androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) recording?.stop() }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -490,79 +563,89 @@ fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.f
     }
     androidx.compose.runtime.LaunchedEffect(elapsedMs, recording != null) { if (recording != null && elapsedMs >= 29_750) recording?.stop() }
     val startTimeRef = remember { mutableStateOf(0L) }
-    Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Pro Walkaround", style = MaterialTheme.typography.headlineSmall)
-        Text("Record a silent walkaround, then build with Ember.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Box(modifier = Modifier.fillMaxWidth().height(300.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))) {
-            if (!hasPermission) {
-                Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Camera permission needed")
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Grant Camera") }
-                }
-            } else {
-                AndroidView(factory = { c ->
-                    val previewView = PreviewView(c).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
-                    val cameraProvider = ProcessCameraProvider.getInstance(c)
-                    cameraProvider.addListener({
-                        val provider = cameraProvider.get()
-                        val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-                        val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build()
-                        val vc = VideoCapture.withOutput(recorder)
-                        videoCapture = vc
-                        provider.unbindAll()
-                        provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, vc)
-                    }, c.mainExecutor)
-                    previewView
-                }, modifier = Modifier.fillMaxSize())
-                Row(modifier = Modifier.align(alignment = Alignment.BottomCenter).fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-                    FilledTonalButton(onClick = { galleryLauncher.launch("video/*") }) { Text("Import") }
-                    Button(onClick = {
-                        val vc = videoCapture
-                        if (recording == null && vc != null) {
-                            val out = File(ctx.cacheDir, "clip_" + System.currentTimeMillis() + ".mp4")
-                            outFile = out; startTimeRef.value = System.currentTimeMillis(); elapsedMs = 0L; vm.setRecording(true)
-                            recording = vc.output.prepareRecording(ctx, FileOutputOptions.Builder(out).build()).start(ctx.mainExecutor) { event ->
-                                if (event is VideoRecordEvent.Status) { val elapsed = System.currentTimeMillis() - startTimeRef.value; elapsedMs = elapsed; vm.setRecordingMs(elapsed) }
-                                else if (event is VideoRecordEvent.Finalize) {
-                                    recording = null; vm.setRecording(false)
-                                    val f = outFile
-                                    if (event.hasError()) return@start
-                                    if (f != null) {
-                                        val retr = MediaMetadataRetriever()
-                                        var actualDurationMs = 0L
-                                        try { retr.setDataSource(f.absolutePath); actualDurationMs = retr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L } finally { try { retr.release() } catch (_: Exception) {} }
-                                        if (actualDurationMs == 0L) actualDurationMs = elapsedMs
-                                        vm.onClipFinalized(f.absolutePath, actualDurationMs); vm.analyzeClips()
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("Pro Walkaround", style = MaterialTheme.typography.headlineSmall)
+            Text("Record a silent walkaround, then build with Ember.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(modifier = Modifier.fillMaxWidth().height(300.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))) {
+                if (!hasPermission) {
+                    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Camera permission needed")
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Grant Camera") }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(onClick = { galleryLauncher.launch("video/*") }) { Text("Import") }
+                    }
+                } else {
+                    AndroidView(factory = { c ->
+                        val previewView = PreviewView(c).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+                        val cameraProvider = ProcessCameraProvider.getInstance(c)
+                        cameraProvider.addListener({
+                            val provider = cameraProvider.get()
+                            val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                            val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build()
+                            val vc = VideoCapture.withOutput(recorder)
+                            videoCapture = vc
+                            provider.unbindAll()
+                            provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, vc)
+                        }, c.mainExecutor)
+                        previewView
+                    }, modifier = Modifier.fillMaxSize())
+                    Row(modifier = Modifier.align(alignment = Alignment.BottomCenter).fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                        FilledTonalButton(onClick = { galleryLauncher.launch("video/*") }) { Text("Import") }
+                        Button(onClick = {
+                            val vc = videoCapture
+                            if (recording == null && vc != null) {
+                                val out = File(ctx.cacheDir, "clip_" + System.currentTimeMillis() + ".mp4")
+                                outFile = out; startTimeRef.value = System.currentTimeMillis(); elapsedMs = 0L; vm.setRecording(true)
+                                recording = vc.output.prepareRecording(ctx, FileOutputOptions.Builder(out).build()).start(ctx.mainExecutor) { event ->
+                                    if (event is VideoRecordEvent.Status) { val elapsed = System.currentTimeMillis() - startTimeRef.value; elapsedMs = elapsed; vm.setRecordingMs(elapsed) }
+                                    else if (event is VideoRecordEvent.Finalize) {
+                                        recording = null; vm.setRecording(false)
+                                        val f = outFile
+                                        if (event.hasError()) return@start
+                                        if (f != null) {
+                                            val retr = MediaMetadataRetriever()
+                                            var actualDurationMs = 0L
+                                            try { retr.setDataSource(f.absolutePath); actualDurationMs = retr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L } finally { try { retr.release() } catch (_: Exception) {} }
+                                            if (actualDurationMs == 0L) actualDurationMs = elapsedMs
+                                            vm.onClipFinalized(f.absolutePath, actualDurationMs); vm.analyzeClips()
+                                        }
                                     }
                                 }
-                            }
-                        } else if (recording != null) recording?.stop()
-                    }) { Text(if (recording == null) "Record" else "Stop") }
-                    Text((elapsedMs/1000).toString() + "s / 30s", style = MaterialTheme.typography.labelSmall)
+                            } else if (recording != null) recording?.stop()
+                        }) { Text(if (recording == null) "Record" else "Stop") }
+                        Surface(
+                            shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+                            color = androidx.compose.ui.graphics.Color(0xB30D1117)
+                        ) {
+                            Text((elapsedMs / 1000).toString() + "s / 30s", color = androidx.compose.ui.graphics.Color(0xFFF1F5F9), style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                        }
+                    }
                 }
             }
-        }
-        ProCaptureGuideOverlay(targetMissingView = state.targetMissingView, recordingMs = elapsedMs)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                when (val a = state.analysisState) {
-                    is AnalysisStatus.Analyzing -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { CircularProgressIndicator(Modifier.size(16.dp)); Text("Analyzing…") }
-                    is AnalysisStatus.Ready -> Text(a.result.objectLabel + " — " + a.result.summary, style = MaterialTheme.typography.bodySmall)
-                    is AnalysisStatus.Failed -> Text("Analysis failed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    is AnalysisStatus.Idle -> Text(state.clips.size.toString() + " clip(s) ready to build", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            ProCaptureGuideOverlay(targetMissingView = state.targetMissingView, recordingMs = elapsedMs)
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    when (val a = state.analysisState) {
+                        is AnalysisStatus.Analyzing -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) { CircularProgressIndicator(Modifier.size(16.dp)); Text("Analyzing…") }
+                        is AnalysisStatus.Ready -> Text(a.result.objectLabel + " — " + a.result.summary, style = MaterialTheme.typography.bodySmall, maxLines = 4, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        is AnalysisStatus.Failed -> Text("Analysis failed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        is AnalysisStatus.Idle -> Text(state.clips.size.toString() + " clip(s) ready to build", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
+            MissingViewsReviewCard(views = state.missingViews, onCapture = { vm.selectTargetMissingView(it) })
+            Text("Style", style = MaterialTheme.typography.labelSmall)
+            ArtStyleSelector(selected = selectedStyle, onSelect = { selectedStyle = it })
+            OutlinedTextField(value = goalInput, onValueChange = { goalInput = it }, label = { Text("Optional goal or notes") }, placeholder = { Text("e.g. emphasize gold cuff") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         }
-        MissingViewsReviewCard(views = state.missingViews, onCapture = { vm.selectTargetMissingView(it) })
-        ArtStyleSelector(selected = selectedStyle, onSelect = { selectedStyle = it })
-        OutlinedTextField(value = goalInput, onValueChange = { goalInput = it }, label = { Text("Optional goal or notes (e.g. emphasize gold cuff)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
         val hasVideoFrames = state.clips.isNotEmpty()
         Button(onClick = {
             val frames = vm.currentBudgetedBase64List()
             if (frames.isEmpty()) return@Button
             onBuildAgent(frames, selectedStyle.name, goalInput.takeIf { it.isNotBlank() }, selectedStyle, CaptureMode.PRO_VIDEO)
-        }, enabled = hasVideoFrames, modifier = Modifier.fillMaxWidth()) { Text("Build with Ember Agent") }
+        }, enabled = hasVideoFrames, modifier = Modifier.fillMaxWidth().height(52.dp)) { Text("Build with Ember Agent") }
         if (!hasVideoFrames) Text("Capture a clip first.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
