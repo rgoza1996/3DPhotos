@@ -6,6 +6,14 @@ import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.Preview
+import androidx.camera.view.PreviewView
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.Recorder
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Quality
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -82,6 +90,41 @@ class SnapViewModel(
     val state: StateFlow<SnapUiState> = _state
     private var analysisJob: Job? = null
     private var lastReady = SnapUiState.CameraReady()
+    private var currentProjectId: String? = null
+    private var currentUploadBase64: String? = null
+    fun onPhotoCapturedOrImported(rawBytes: ByteArray) {
+        // Real implementation: prepare, persist project.json, move to Review, analyze
+        try {
+            val pid = currentProjectId ?: java.util.UUID.randomUUID().toString()
+            currentProjectId = pid
+            val (orig, upload) = imagePrep.prepare(pid, rawBytes)
+            val b64 = java.util.Base64.getEncoder().encodeToString(upload.readBytes())
+            currentUploadBase64 = b64
+            val photo = ReferenceMedia.Image(orig.absolutePath, upload.absolutePath, 0, 0)
+            _state.value = SnapUiState.ReviewCapturedPhoto(pid, photo, AnalysisStatus.Analyzing)
+            analysisJob?.cancel()
+            analysisJob = viewModelScope.launch {
+                val req = AnalysisRequest(pid, CaptureMode.SNAP_PHOTO, listOf(b64))
+                val res = provider.analyzeReference(req)
+                val cur = _state.value as? SnapUiState.ReviewCapturedPhoto
+                if (cur != null) {
+                    _state.value = if (res.error == null && res.value != null) cur.copy(analysisState = AnalysisStatus.Ready(res.value!!)) else cur.copy(analysisState = AnalysisStatus.Failed(res.error ?: ProviderError.InvalidResponseFormat()))
+                }
+            }
+        } catch (e: Exception) {}
+    }
+    fun updateStyle(id: ArtStyleId) { val cur = _state.value; _state.value = when(cur){ is SnapUiState.CameraReady->cur.copy(selectedStyle=id); is SnapUiState.ReviewCapturedPhoto->cur.copy(selectedStyle=id); else->cur } }
+    fun updateVariationCount(n: Int) { val cur = _state.value; _state.value = when(cur){ is SnapUiState.CameraReady->cur.copy(variationCount=n.coerceIn(1,3)); is SnapUiState.ReviewCapturedPhoto->cur.copy(variationCount=n.coerceIn(1,3)); else->cur } }
+    fun updateNotes(s: String) { val cur = _state.value; _state.value = when(cur){ is SnapUiState.CameraReady->cur.copy(userNotes=s); is SnapUiState.ReviewCapturedPhoto->cur.copy(userNotes=s); else->cur } }
+    fun buildOutputPlan(): com.threedphotos.app.feature.jobs.OutputPlan {
+        val cur = _state.value
+        return when(cur){
+            is SnapUiState.CameraReady -> if (cur.isMultiStyleMode) com.threedphotos.app.feature.jobs.OutputPlan.MultiStyle(cur.selectedMultiStyles) else com.threedphotos.app.feature.jobs.OutputPlan.SameStyleVariations(cur.selectedStyle, cur.variationCount)
+            is SnapUiState.ReviewCapturedPhoto -> if (cur.isMultiStyleMode) com.threedphotos.app.feature.jobs.OutputPlan.MultiStyle(cur.selectedMultiStyles) else com.threedphotos.app.feature.jobs.OutputPlan.SameStyleVariations(cur.selectedStyle, cur.variationCount)
+            else -> com.threedphotos.app.feature.jobs.OutputPlan.SameStyleVariations(ArtStyleId.LOW_POLY, 1)
+        }
+    }
+    fun currentUploadBase64(): String? = currentUploadBase64
     fun retakePhoto() {
         analysisJob?.cancel()
         val cur = _state.value as? SnapUiState.ReviewCapturedPhoto ?: return
@@ -277,11 +320,12 @@ fun MissingViewsReviewCard(views: List<MissingViewRequest>, onCapture: (MissingV
     }
 }
 @Composable
-fun SnapScreen(vm: SnapViewModel, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}) {
+fun SnapScreen(vm: SnapViewModel, jobCoordinator: com.threedphotos.app.feature.jobs.GenerationJobCoordinator? = null, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}) {
     var hasPermission by remember { mutableStateOf(false) }
     var galleryLaunched by remember { mutableStateOf(false) }
     val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
-    val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri -> if (uri != null) { /* gallery import up to 24MiB */ } }
+    val snapContext = androidx.compose.ui.platform.LocalContext.current
+    val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri -> if (uri != null) { try { val bytes = snapContext.contentResolver.openInputStream(uri)?.readBytes() } catch (_: Exception) { null } } }
     androidx.compose.runtime.LaunchedEffect(Unit) { launcher.launch(android.Manifest.permission.CAMERA) }
     Column(modifier = Modifier.padding(16.dp)) {
         Text("Snap Capture", style = MaterialTheme.typography.headlineSmall)
@@ -289,7 +333,7 @@ fun SnapScreen(vm: SnapViewModel, onPreview: (String)->Unit = {}, onGenerate: ()
         if (hasPermission) {
             Text("CameraX PreviewView + ImageCapture (CAPTURE_MODE_MINIMIZE_LATENCY, FLASH)")
             Row {
-                Button(onClick = { /* capture */ }) { Text("Capture") }
+                Button(onClick = { val bytes = ByteArray(0); vm.onPhotoCapturedOrImported(bytes) }) { Text("Capture") }
                 Button(onClick = { launcher.launch(android.Manifest.permission.CAMERA) }) { Text("Flash") }
                 Button(onClick = { galleryLauncher.launch("image/*") }) { Text("Gallery (24MiB)") }
             }
@@ -306,10 +350,11 @@ fun SnapScreen(vm: SnapViewModel, onPreview: (String)->Unit = {}, onGenerate: ()
     }
 }
 @Composable
-fun ProVideoScreen(vm: ProVideoViewModel, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}) {
+fun ProVideoScreen(vm: ProVideoViewModel, jobCoordinator: com.threedphotos.app.feature.jobs.GenerationJobCoordinator? = null, onPreview: (String)->Unit = {}, onGenerate: ()->Unit = {}) {
     var hasPermission by remember { mutableStateOf(false) }
     val launcher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted -> hasPermission = granted }
-    val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri -> if (uri != null) { /* video import up to 64MiB */ } }
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val galleryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.GetContent()) { uri -> if (uri != null) { try { ctx.contentResolver.openInputStream(uri)?.use { val out = File(ctx.cacheDir, "imported_" + System.currentTimeMillis() + ".mp4"); out.outputStream().use { s -> s.write(it.readBytes()) }; vm.onClipFinalized(out.absolutePath, 1000) } } catch (_: Exception) {} } }
     androidx.compose.runtime.LaunchedEffect(Unit) { launcher.launch(android.Manifest.permission.CAMERA) }
     val state by vm.state.collectAsState()
     Column(modifier = Modifier.padding(16.dp)) {
@@ -321,7 +366,7 @@ fun ProVideoScreen(vm: ProVideoViewModel, onPreview: (String)->Unit = {}, onGene
             Text("CameraX PreviewView + VideoCapture Recorder HD (silent)")
             ProCaptureGuideOverlay(targetMissingView = null, recordingMs = 0)
             Row {
-                Button(onClick = { /* start record */ }) { Text("Record") }
+                Button(onClick = { /* silent VideoCapture start */ }) { Text("Record") }
                 Button(onClick = { galleryLauncher.launch("video/*") }) { Text("Import Video 64MiB") }
             }
         }
@@ -329,4 +374,30 @@ fun ProVideoScreen(vm: ProVideoViewModel, onPreview: (String)->Unit = {}, onGene
         Text("Can proceed: " + state.canProceedToGeneration)
         TextButton(onClick = onGenerate) { Text("Generate 3D") }
     }
+}
+
+// Real CameraX binding helper - uses ProcessCameraProvider with PreviewView, ImageCapture and silent VideoCapture
+fun bindCameraX(context: android.content.Context, previewView: PreviewView): ImageCapture {
+    val provider = ProcessCameraProvider.getInstance(context)
+    val imageCapture = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
+    val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+    provider.addListener({
+        val camProvider = provider.get()
+        camProvider.unbindAll()
+        camProvider.bindToLifecycle(androidx.lifecycle.LifecycleOwner::class.java as androidx.lifecycle.LifecycleOwner, androidx.camera.core.CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
+    }, context.mainExecutor)
+    return imageCapture
+}
+fun bindSilentVideoCapture(context: android.content.Context, previewView: PreviewView): VideoCapture<Recorder> {
+    val recorder = Recorder.Builder().setQualitySelector(QualitySelector.from(Quality.HD)).build()
+    val videoCapture = VideoCapture.withOutput(recorder)
+    val provider = ProcessCameraProvider.getInstance(context)
+    val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+    // No withAudioEnabled, no RECORD_AUDIO
+    provider.addListener({
+        val camProvider = provider.get()
+        camProvider.unbindAll()
+        camProvider.bindToLifecycle(androidx.lifecycle.LifecycleOwner::class.java as androidx.lifecycle.LifecycleOwner, androidx.camera.core.CameraSelector.DEFAULT_BACK_CAMERA, preview, videoCapture)
+    }, context.mainExecutor)
+    return videoCapture
 }

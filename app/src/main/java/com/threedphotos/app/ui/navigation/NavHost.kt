@@ -9,6 +9,8 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -84,11 +86,11 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
             composable(AppDestination.Home.route) { HomeScreen(onSnap = { nav.navigate(AppDestination.Snap.route) }, onPro = { nav.navigate(AppDestination.Pro.route) }) }
             composable(AppDestination.Snap.route) {
                 val vm = remember { container?.createSnapViewModel() }
-                if (vm != null) SnapScreen(vm, onPreview = { nav.navigate("preview/" + it) }, onGenerate = { nav.navigate("preview/test") }) else Text("Snap")
+                if (vm != null) SnapScreen(vm, jobCoordinator = container?.generationJobCoordinator, onPreview = { nav.navigate("preview/" + it) }) else Text("Snap")
             }
             composable(AppDestination.Pro.route) {
                 val vm = remember { container?.createProVideoViewModel() }
-                if (vm != null) ProVideoScreen(vm, onPreview = { nav.navigate("preview/" + it) }, onGenerate = { nav.navigate("preview/test") }) else Text("Pro")
+                if (vm != null) ProVideoScreen(vm, jobCoordinator = container?.generationJobCoordinator, onPreview = { nav.navigate("preview/" + it) }) else Text("Pro")
             }
             composable(AppDestination.Assets.route) {
                 val vm = remember { container?.createAssetLibraryViewModel() }
@@ -105,7 +107,9 @@ fun ThreeDPhotosNavHost(container: AppContainer? = null) {
             }
             composable(AppDestination.Preview.route) { backStackEntry ->
                 val jobId = backStackEntry.arguments?.getString("jobId") ?: ""
-                com.threedphotos.app.feature.renderer.PreviewComparisonScreen(outputs = emptyList())
+                val jobs = container?.generationJobCoordinator?.jobsFlow?.collectAsState()?.value ?: emptyList()
+                val job = jobs.firstOrNull { it.id == jobId }
+                com.threedphotos.app.feature.renderer.PreviewComparisonScreen(outputs = job?.outputs ?: emptyList())
                 Text("Preview jobId: " + jobId)
             }
             composable(AppDestination.AssetDetail.route) { backStackEntry ->

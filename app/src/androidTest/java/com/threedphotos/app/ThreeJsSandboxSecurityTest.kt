@@ -12,7 +12,7 @@ class ThreeJsSandboxSecurityTest {
         val ctx = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
         val wv = WebView(ctx)
         // Configure before asserting - as required
-        com.threedphotos.app.feature.renderer.configureSandboxWebView(wv, onMessage = {})
+        com.threedphotos.app.feature.renderer.configureSandboxWebView(wv, onMessage = { _, _ -> })
         val s = wv.settings
         assert(s.javaScriptEnabled)
         assert(!s.allowFileAccess)
@@ -36,7 +36,7 @@ class ThreeJsSandboxSecurityTest {
         val port = ss.localPort
         val ctx = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
         val wv = WebView(ctx)
-        com.threedphotos.app.feature.renderer.configureSandboxWebView(wv, onMessage = {})
+        com.threedphotos.app.feature.renderer.configureSandboxWebView(wv, onMessage = { _, _ -> })
         val client = wv.webViewClient
         assert(client != null)
         // Load sandbox via allowed URL - should not open TCP to loopback

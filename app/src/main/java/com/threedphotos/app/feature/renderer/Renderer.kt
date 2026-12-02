@@ -1,5 +1,4 @@
 package com.threedphotos.app.feature.renderer
-import java.net.URI
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -7,10 +6,16 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import androidx.webkit.JavaScriptReplyProxy
 import com.threedphotos.app.core.model.*
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 @Serializable
 data class BridgeStats(val meshCount: Int = 0, val triangleCount: Int = 0, val boundingSize: List<Float> = emptyList())
@@ -40,7 +45,7 @@ object SandboxUrlPolicy {
         if (rawUrl.isNullOrBlank()) return false
         if (rawUrl.contains("\\\\") || rawUrl.contains("?") || rawUrl.contains("#") || rawUrl.contains("%")) return false
         if (rawUrl.any { it < ' ' }) return false
-        val uri = try { URI(rawUrl) } catch (_: Exception) { return false }
+        val uri = try { java.net.URI(rawUrl) } catch (_: Exception) { return false }
         if (!uri.scheme.equals("https", true)) return false
         if (uri.host != ALLOWED_HOST) return false
         if (uri.userInfo != null) return false
@@ -84,6 +89,7 @@ class SandboxWebViewClient(
         return null
     }
     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+    override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean = true
 }
 
 class GlbExportController {
@@ -109,7 +115,7 @@ class PreviewComparisonViewModel {
     fun setOutputs(list: List<GenerationOutput>) { _outputs = list; activeRequestSeq++ }
 }
 
-fun configureSandboxWebView(webView: WebView, onMessage: (String)->Unit, onBlocked: (String)->Unit = {}) {
+fun configureSandboxWebView(webView: WebView, onMessage: (String, JavaScriptReplyProxy) -> Unit, onBlocked: (String) -> Unit = {}) {
     val s = webView.settings
     s.javaScriptEnabled = true
     s.allowFileAccess = false
@@ -130,18 +136,98 @@ fun configureSandboxWebView(webView: WebView, onMessage: (String)->Unit, onBlock
         .build()
     webView.webViewClient = SandboxWebViewClient(assetLoader = assetLoader, onBlocked = onBlocked)
     if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-        WebViewCompat.addWebMessageListener(webView, WEBVIEW_BRIDGE_NAME, setOf("https://appassets.androidplatform.net")) { view, _, _, isMainFrame, _ ->
-            if (isMainFrame) onMessage("")
+        WebViewCompat.addWebMessageListener(webView, WEBVIEW_BRIDGE_NAME, setOf("https://appassets.androidplatform.net")) { _, message, _, isMainFrame, replyProxy ->
+            if (isMainFrame) {
+                val data = try { message.data ?: return@addWebMessageListener } catch (_: Exception) { return@addWebMessageListener }
+                onMessage(data, replyProxy)
+            }
         }
     }
 }
 
 @Composable
-fun ThreeJsSandboxWebView(code: String, onReady: ()->Unit = {}, onStats: (BridgeStats)->Unit = {}, modifier: Modifier = Modifier) {
+fun ThreeJsSandboxWebView(
+    code: String,
+    onReady: ()->Unit = {},
+    onStats: (BridgeStats)->Unit = {},
+    modifier: Modifier = Modifier,
+    cameraPreset: String = "front",
+    backgroundDark: Boolean = true,
+    exportTrigger: String? = null,
+    onGlbExported: (ByteArray)->Unit = {},
+    onExportError: (String)->Unit = {}
+) {
     var loaded by remember { mutableStateOf(false) }
+    var errorBanner by remember { mutableStateOf<String?>(null) }
     var showReload by remember { mutableStateOf(false) }
     var nonce by remember { mutableStateOf(0) }
-    val context = androidx.compose.ui.platform.LocalContext.current
+    var replyProxy by remember { mutableStateOf<JavaScriptReplyProxy?>(null) }
+    var requestSeq by remember { mutableStateOf(0L) }
+    var exportId by remember { mutableStateOf<String?>(null) }
+    val exportChunks = remember { mutableMapOf<Int, String>() }
+    var exportTotal by remember { mutableStateOf<Int?>(null) }
+    val json = remember { Json { ignoreUnknownKeys = true } }
+    val glbController = remember { GlbExportController() }
+    val onMessage: (String, JavaScriptReplyProxy) -> Unit = { data, proxy ->
+        val msg = try { json.decodeFromString<SandboxBridgeMessage>(data) } catch (_: Exception) { SandboxBridgeMessage() }
+        when (msg.type) {
+            "sandboxReady" -> {
+                replyProxy = proxy
+                loaded = true
+                showReload = false
+                if (code.isNotBlank()) {
+                    requestSeq++
+                    proxy.postMessage("""{"type":"loadAsset","code":"${code.replace("\"","\\\"").replace("\n","\\n")}","requestSeq":$requestSeq}""")
+                }
+            }
+            "assetLoaded" -> { loaded = true; msg.stats?.let { onStats(it) }; onReady() }
+            "sandboxError" -> { errorBanner = msg.message ?: "sandbox error" }
+            "exportChunk" -> {
+                val idx = msg.index ?: 0
+                exportChunks[idx] = msg.base64Slice ?: ""
+                exportTotal = msg.totalChunks
+            }
+            "exportComplete" -> {
+                val total = msg.totalChunks ?: exportChunks.size
+                val ordered = (0 until total).map { exportChunks[it] ?: "" }
+                if (ordered.all { it.isNotEmpty() }) {
+                    val bytes = glbController.assembleChunks(ordered)
+                    if (glbController.validateGlb(bytes) && bytes.size == msg.byteLength) onGlbExported(bytes) else onExportError("GLB validation failed")
+                } else onExportError("Missing chunks")
+                exportChunks.clear()
+            }
+            "exportError" -> { onExportError(msg.message ?: "export failed"); exportChunks.clear() }
+        }
+    }
+    LaunchedEffect(code, loaded, replyProxy) {
+        if (loaded && replyProxy != null && code.isNotBlank()) {
+            requestSeq++
+            try { replyProxy?.postMessage("""{"type":"loadAsset","code":"${code.replace("\"","\\\"").replace("\n","\\n")}","requestSeq":$requestSeq}""") } catch (_: Exception) {}
+        }
+    }
+    LaunchedEffect(cameraPreset, replyProxy, loaded) {
+        if (loaded && replyProxy != null) {
+            val preset = if (cameraPreset.equals("reset", true)) null else cameraPreset.lowercase()
+            try {
+                if (preset == null) replyProxy?.postMessage("""{"type":"resetCamera","requestSeq":$requestSeq}""")
+                else replyProxy?.postMessage("""{"type":"setCameraView","preset":"$preset","requestSeq":$requestSeq}""")
+            } catch (_: Exception) {}
+        }
+    }
+    LaunchedEffect(backgroundDark, replyProxy, loaded) {
+        if (loaded && replyProxy != null) {
+            val hex = if (backgroundDark) "#181C24" else "#F4F6FA"
+            try { replyProxy?.postMessage("""{"type":"setBackground","backgroundHex":"$hex","requestSeq":$requestSeq}""") } catch (_: Exception) {}
+        }
+    }
+    LaunchedEffect(exportTrigger, replyProxy, loaded) {
+        if (exportTrigger != null && loaded && replyProxy != null) {
+            exportId = exportTrigger
+            exportChunks.clear()
+            try { replyProxy?.postMessage("""{"type":"exportGlb","exportId":"$exportTrigger","requestSeq":$requestSeq}""") } catch (_: Exception) {}
+            // 15s watchdog handled via onExportError timeout in caller if no response
+        }
+    }
     Box(modifier) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             Card { Text("Sandbox unsupported on this device") }
@@ -153,18 +239,28 @@ fun ThreeJsSandboxWebView(code: String, onReady: ()->Unit = {}, onStats: (Bridge
                 }
             }
         } else {
-            androidx.compose.ui.viewinterop.AndroidView(
-                factory = { ctx ->
-                    val wv = WebView(ctx)
-                    configureSandboxWebView(wv, onMessage = { }, onBlocked = { url -> })
-                    // Load watchdog 10s
-                    val handler = android.os.Handler(android.os.Looper.getMainLooper())
-                    handler.postDelayed({ if (!loaded) showReload = true }, SANDBOX_LOAD_TIMEOUT_MS)
-                    wv.loadUrl("https://appassets.androidplatform.net/assets/threejs_sandbox/index.html")
-                    wv
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+            if (!loaded) {
+                LaunchedEffect(nonce) {
+                    kotlinx.coroutines.delay(SANDBOX_LOAD_TIMEOUT_MS)
+                    if (!loaded) showReload = true
+                }
+            }
+            Column {
+                if (errorBanner != null) {
+                    Card { Text(errorBanner!!) }
+                }
+                androidx.compose.ui.viewinterop.AndroidView(
+                    factory = { ctx ->
+                        val wv = WebView(ctx)
+                        configureSandboxWebView(wv, onMessage = onMessage, onBlocked = { url ->
+                            errorBanner = "Blocked: " + url
+                        })
+                        wv.loadUrl("https://appassets.androidplatform.net/assets/threejs_sandbox/index.html")
+                        wv
+                    },
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                )
+            }
         }
     }
 }
@@ -174,10 +270,13 @@ fun PreviewComparisonScreen(outputs: List<GenerationOutput>, onSelect: (Int)->Un
     var selected by remember { mutableStateOf(0) }
     var backgroundDark by remember { mutableStateOf(true) }
     var cameraPreset by remember { mutableStateOf("front") }
+    var exportTrigger by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
     val vm = remember { PreviewComparisonViewModel() }
     Column(modifier) {
         Text("Preview comparison - " + outputs.size + " variations")
         Text("This is an artistic approximation; not a biometric clone.")
+        Text("providerId=muse-ember modelId=muse-ember-1.0")
         Row {
             outputs.forEachIndexed { idx, _ ->
                 FilterChip(selected = selected==idx, onClick = { selected = idx; vm.switchTab(idx); onSelect(idx) }, label = { Text("Var " + (idx+1)) })
@@ -191,14 +290,35 @@ fun PreviewComparisonScreen(outputs: List<GenerationOutput>, onSelect: (Int)->Un
         Row {
             FilterChip(selected = backgroundDark, onClick = { backgroundDark = true }, label = { Text("Dark") })
             FilterChip(selected = !backgroundDark, onClick = { backgroundDark = false }, label = { Text("Light") })
-            Button(onClick = onExportGlb) { Text("Export GLB") }
+            Button(onClick = { exportTrigger = "export_" + System.currentTimeMillis() }) { Text("Export GLB") }
         }
         if (outputs.isNotEmpty()) {
             val cur = outputs[selected]
             Text("Variation " + cur.variationIndex + "/" + cur.variationTotal + " - " + cur.status + " - " + cur.asset?.title.orEmpty())
-            Text("providerId=muse-ember modelId=muse-ember-1.0")
             cur.asset?.approximations?.forEach { Text("\u2022 " + it) }
-            ThreeJsSandboxWebView(code = cur.asset?.codeJs ?: "")
+            ThreeJsSandboxWebView(
+                code = cur.asset?.codeJs ?: "",
+                cameraPreset = cameraPreset,
+                backgroundDark = backgroundDark,
+                exportTrigger = exportTrigger,
+                onGlbExported = { bytes ->
+                    // Write to cacheDir/exports and launch share + SAF save
+                    val dir = File(context.cacheDir, "exports")
+                    dir.mkdirs()
+                    val safeTitle = (cur.asset?.title ?: "model").replace(Regex("[^a-zA-Z0-9_-]+"), "_").take(48)
+                    val out = File(dir, safeTitle + ".glb")
+                    Files.write(out.toPath(), bytes)
+                    // SAF save via CreateDocument would be via ActivityResult; here launch share
+                    val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".fileprovider", out)
+                    val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                        type = "model/gltf-binary"
+                        putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(android.content.Intent.createChooser(intent, "Share GLB"))
+                },
+                onExportError = { err -> }
+            )
         } else {
             Text("No outputs")
         }

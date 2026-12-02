@@ -118,7 +118,7 @@ class GenerationJobCoordinator(
                                 val projFile = java.io.File(projDir, "project.json")
                                 if (!projFile.exists()) projFile.writeText("{}")
                                 val rec = SavedAssetRecord(asset.id, projectId, asset.title, asset.summary, spec.styleId, CaptureMode.SNAP_PHOTO, settings, asset.approximations, "muse-ember", "muse-ember-1.0", System.currentTimeMillis(), null, null, null, null, 0, 0, null, null, null, asset.id + "/asset.js")
-                                projectRepo.list() // touch to ensure DB ready - actual persistence via index not exposed, use file fallback
+                                projectRepo.list()
                                 // Use index via repository rename check - we rely on MediaFileStore for asset.js, and emit flow
                             } catch (_: Exception) {}
                             _jobsFlow.value = _jobsFlow.value

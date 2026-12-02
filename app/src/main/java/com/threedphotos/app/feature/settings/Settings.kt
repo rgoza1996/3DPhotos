@@ -50,7 +50,8 @@ fun SettingsScreen(vm: SettingsViewModel, modifier: Modifier = Modifier) {
             Spacer(modifier = Modifier.width(8.dp))
             Button(onClick = { vm.clearKey() }) { Text("Clear Key") }
             Spacer(modifier = Modifier.width(8.dp))
-            Button(onClick = { kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch { val ok = vm.ping(); pingResult = if (ok) "Connection OK" else "Connection failed" } }) { Text("Test Connection") }
+            val scope = rememberCoroutineScope()
+            Button(onClick = { scope.launch { val ok = vm.ping(); pingResult = if (ok) "Connection OK" else "Connection failed" } }) { Text("Test Connection") }
         }
         if (pingResult != null) Text(pingResult!!)
         if (cost >= 8.50) Card { Text("Runtime limit $8.50 reached \u2014 stop new work") }
